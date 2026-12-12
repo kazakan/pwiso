@@ -3,7 +3,8 @@ name: Release
 # Pushing a tag vX.Y.Z (matching the version in Cargo.toml, with a `## [X.Y.Z]`
 # section in CHANGELOG.md) tests the crate, builds the Windows binaries, publishes
 # the GitHub Release with that CHANGELOG section as notes, and publishes the crate
-# to crates.io when the CARGO_REGISTRY_TOKEN secret is set.
+# to crates.io through Trusted Publishing (no stored token; the repository and
+# this workflow file are registered as trusted publishers on crates.io).
 # Running it by hand (workflow_dispatch) only builds the zips as artifacts.
 on:
   push:
@@ -121,19 +122,31 @@ jobs:
     needs: [version, build]
     # The crate builds on Windows only, and `cargo publish` builds it to verify.
     runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write # Trusted Publishing: crates.io trusts this repo + release.yml via OIDC
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - name: cargo publish
+      - name: Skip if this version is already on crates.io
+        id: check
         shell: pwsh
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
-          if (-not $env:CARGO_REGISTRY_TOKEN) {
-            Write-Output "::warning::CARGO_REGISTRY_TOKEN is not set; skipping crates.io. Add it under Settings > Secrets and variables > Actions."
-            exit 0
+          $versions = (Invoke-RestMethod https://crates.io/api/v1/crates/pwiso -UserAgent "pwiso-release (github.com/kazakan/pwiso)").versions.num
+          if ($versions -contains $env:VERSION) {
+            Write-Output "::notice::pwiso $env:VERSION is already on crates.io; not publishing it again."
+            "publish=false" >> $env:GITHUB_OUTPUT
+          } else {
+            "publish=true" >> $env:GITHUB_OUTPUT
           }
-          cargo publish --locked
-          if ($LASTEXITCODE -ne 0) { throw "cargo publish failed" }
-
-
+      - name: Get a short-lived crates.io token
+        if: steps.check.outputs.publish == 'true'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: cargo publish
+        if: steps.check.outputs.publish == 'true'
+        run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
