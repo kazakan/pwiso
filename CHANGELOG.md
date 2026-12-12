@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - PROGRAM and everything it starts end when pwiso ends or is killed (job object).
 - stdin, stdout and stderr are passed to PROGRAM.
 - Library API: `pwiso::Command`, `pwiso::Mapping`, `pwiso::Child`.
+- Licensed under Apache-2.0.
 
 [Unreleased]: https://github.com/kazakan/pwiso/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/kazakan/pwiso/releases/tag/v0.1.0
+

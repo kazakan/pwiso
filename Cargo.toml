@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.82"
 description = "Run several copies of a Windows program side by side, each with its own drive letters and COM ports, as ordinary windows on the same desktop."
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 repository = "https://github.com/kazakan/pwiso"
 readme = "README.md"
 keywords = ["windows", "isolation", "testing", "dos-device", "serial"]
@@ -42,5 +42,6 @@ targets = ["x86_64-pc-windows-msvc", "i686-pc-windows-msvc", "aarch64-pc-windows
 opt-level = "s"
 lto = true
 strip = true
+
 
 

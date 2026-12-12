@@ -140,6 +140,6 @@ them: Win32, the C runtime, .NET, Java, 32-bit and 64-bit programs alike.
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
-[MIT license](LICENSE-MIT) at your option.
+Licensed under the [Apache License, Version 2.0](LICENSE).
+
 
