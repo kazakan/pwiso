@@ -1,0 +1,136 @@
+name: Release
+
+# Pushing a tag vX.Y.Z (matching the version in Cargo.toml, with a `## [X.Y.Z]`
+# section in CHANGELOG.md) tests the crate, builds the Windows binaries, publishes
+# the GitHub Release with that CHANGELOG section as notes, and publishes the crate
+# to crates.io when the CARGO_REGISTRY_TOKEN secret is set.
+# Running it by hand (workflow_dispatch) only builds the zips as artifacts.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: Check version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: v
+        name: Compare Cargo.toml, tag and CHANGELOG.md
+        run: |
+          version=$(sed -n '/^\[package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)
+          echo "Cargo.toml version: $version"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::version $version is not semantic (X.Y.Z or X.Y.Z-pre)"; exit 1
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $version"; exit 1
+          fi
+          grep -q "^## \[$version\]" CHANGELOG.md || { echo "::error::CHANGELOG.md has no [$version] section"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Test and build
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
+      - name: Make sure seclogon is running
+        shell: pwsh
+        run: |
+          Set-Service seclogon -StartupType Manual
+          Start-Service seclogon
+      - name: Test
+        run: cargo test --locked
+      - name: Build and zip
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          foreach ($target in "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc") {
+            cargo build --release --locked --target $target
+            if ($LASTEXITCODE -ne 0) { throw "build failed for $target" }
+            $name = "pwiso-v$env:VERSION-$target"
+            New-Item -ItemType Directory "dist/$name" | Out-Null
+            Copy-Item "target/$target/release/pwiso.exe", README.md, CHANGELOG.md, LICENSE-MIT, LICENSE-APACHE "dist/$name/"
+            Compress-Archive -Path "dist/$name/*" -DestinationPath "dist/$name.zip"
+          }
+          Get-ChildItem dist/*.zip | ForEach-Object {
+            "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          } | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          Get-Content dist/SHA256SUMS.txt
+      - name: Check the x64 binary runs
+        shell: pwsh
+        run: |
+          $exe = "target/x86_64-pc-windows-msvc/release/pwiso.exe"
+          & $exe --version
+          & $exe run -q -- cmd /c exit 5
+          if ($LASTEXITCODE -ne 5) { throw "expected exit code 5, got $LASTEXITCODE" }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-zips
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  github-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-zips
+          path: packages
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -e
+          # Notes: the CHANGELOG.md section for this version, without its heading.
+          awk -v v="$VERSION" '
+            $0 ~ "^## \\[" v "\\]" { on = 1; next }
+            on && /^## \[/ { exit }
+            on { print }
+          ' CHANGELOG.md > notes.md
+          prerelease=""
+          [[ "$VERSION" == *-* ]] && prerelease="--prerelease"
+          gh release create "$GITHUB_REF_NAME" packages/* \
+            --title "pwiso $VERSION" --notes-file notes.md --verify-tag $prerelease
+
+  crates-io:
+    name: Publish to crates.io
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [version, build]
+    # The crate builds on Windows only, and `cargo publish` builds it to verify.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cargo publish
+        shell: pwsh
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if (-not $env:CARGO_REGISTRY_TOKEN) {
+            Write-Output "::warning::CARGO_REGISTRY_TOKEN is not set; skipping crates.io. Add it under Settings > Secrets and variables > Actions."
+            exit 0
+          }
+          cargo publish --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo publish failed" }

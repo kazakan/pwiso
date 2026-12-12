@@ -1,0 +1,46 @@
+[package]
+name = "pwiso"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+description = "Run several copies of a Windows program side by side, each with its own drive letters and COM ports, as ordinary windows on the same desktop."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/kazakan/pwiso"
+readme = "README.md"
+keywords = ["windows", "isolation", "testing", "dos-device", "serial"]
+categories = ["command-line-utilities", "development-tools::testing", "os::windows-apis"]
+exclude = [".github/"]
+
+[lib]
+name = "pwiso"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pwiso"
+path = "src/main.rs"
+
+[dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+]
+
+[dev-dependencies.windows-sys]
+version = "0.61"
+features = ["Win32_System_Pipes", "Win32_System_IO", "Win32_UI_Shell"]
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = ["x86_64-pc-windows-msvc", "i686-pc-windows-msvc", "aarch64-pc-windows-msvc"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+
+

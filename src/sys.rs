@@ -1,0 +1,362 @@
+//! Windows side: new logon session, per-session DOS device links, job object.
+
+use crate::{Command, Console, Error, Mapping, Result};
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::ptr::{null, null_mut};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::Security::{DuplicateToken, RevertToSelf, SecurityImpersonation, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY};
+use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateProcessWithLogonW, GetExitCodeProcess, OpenProcessToken, ResumeThread, SetThreadToken, TerminateProcess, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, INFINITE, LOGON_NETCREDENTIALS_ONLY, PROCESS_INFORMATION,
+    STARTF_USESTDHANDLES, STARTUPINFOW,
+};
+
+struct Handle(HANDLE);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+// The handles are plain kernel handles; using them from another thread is fine.
+unsafe impl Send for Handle {}
+unsafe impl Sync for Handle {}
+
+pub(crate) struct Child {
+    pub(crate) pid: u32,
+    process: Handle,
+    // Closing the job (when Child is dropped) kills the program and its children.
+    job: Handle,
+    // The mapping links are temporary kernel objects: they exist while we hold them.
+    _links: Vec<Handle>,
+}
+
+// ntdll: object directories and symbolic links. Stable since NT 4, documented in the WDK.
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *const u16,
+}
+
+#[repr(C)]
+struct ObjectAttributes {
+    length: u32,
+    root_directory: HANDLE,
+    object_name: *const UnicodeString,
+    attributes: u32,
+    security_descriptor: *const std::ffi::c_void,
+    security_quality_of_service: *const std::ffi::c_void,
+}
+
+const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+const DIRECTORY_TRAVERSE_AND_CREATE: u32 = 0x0001 | 0x0002 | 0x0004 | 0x0008; // query, traverse, create object, create subdirectory
+const SYMBOLIC_LINK_ALL_ACCESS: u32 = 0x000F_0001;
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtOpenDirectoryObject(handle: *mut HANDLE, access: u32, attributes: *const ObjectAttributes) -> i32;
+    fn NtCreateSymbolicLinkObject(
+        handle: *mut HANDLE,
+        access: u32,
+        attributes: *const ObjectAttributes,
+        target: *const UnicodeString,
+    ) -> i32;
+    fn RtlNtStatusToDosError(status: i32) -> u32;
+}
+
+/// Run `f` with the NT name `name` (a UNICODE_STRING over `wide` without its NUL).
+fn with_unicode<T>(wide: &[u16], f: impl FnOnce(&UnicodeString) -> T) -> T {
+    let chars = wide.strip_suffix(&[0]).unwrap_or(wide);
+    let bytes = (chars.len() * 2) as u16;
+    f(&UnicodeString { length: bytes, maximum_length: bytes, buffer: chars.as_ptr() })
+}
+
+fn object_attributes(name: &UnicodeString, root: HANDLE) -> ObjectAttributes {
+    ObjectAttributes {
+        length: std::mem::size_of::<ObjectAttributes>() as u32,
+        root_directory: root,
+        object_name: name,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: null(),
+        security_quality_of_service: null(),
+    }
+}
+
+fn nt_error(what: &str, status: i32) -> Error {
+    let code = unsafe { RtlNtStatusToDosError(status) };
+    Error::io(format!("{what} failed (NTSTATUS {:#010x})", status as u32), std::io::Error::from_raw_os_error(code as i32))
+}
+
+impl Child {
+    /// `timeout_ms`: None = wait forever. Ok(None) = still running.
+    pub(crate) fn wait(&mut self, timeout_ms: Option<u32>) -> Result<Option<u32>> {
+        match unsafe { WaitForSingleObject(self.process.0, timeout_ms.unwrap_or(INFINITE)) } {
+            WAIT_OBJECT_0 => {
+                let mut code = 0u32;
+                if unsafe { GetExitCodeProcess(self.process.0, &mut code) } == 0 {
+                    return Err(last_error("GetExitCodeProcess"));
+                }
+                Ok(Some(code))
+            }
+            WAIT_TIMEOUT => Ok(None),
+            _ => Err(last_error("WaitForSingleObject")),
+        }
+    }
+
+    pub(crate) fn kill(&mut self) -> Result<()> {
+        if unsafe { TerminateJobObject(self.job.0, 1) } == 0 {
+            return Err(last_error("TerminateJobObject"));
+        }
+        Ok(())
+    }
+}
+
+fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
+    s.as_ref().encode_wide().chain(Some(0)).collect()
+}
+
+fn last_error(what: &str) -> Error {
+    let code = unsafe { GetLastError() };
+    Error::io(format!("{what} failed"), std::io::Error::from_raw_os_error(code as i32))
+}
+
+/// Append one argument, quoted the way CommandLineToArgvW and the MSVC runtime
+/// read it back.
+fn quote(arg: &OsStr, out: &mut Vec<u16>) {
+    const BS: u16 = b'\\' as u16;
+    const QT: u16 = b'"' as u16;
+    let a: Vec<u16> = arg.encode_wide().collect();
+    let plain = !a.is_empty() && !a.iter().any(|&c| c == b' ' as u16 || c == b'\t' as u16 || c == b'\n' as u16 || c == 0x0b || c == QT);
+    if plain {
+        out.extend(a);
+        return;
+    }
+    out.push(QT);
+    let mut backslashes = 0;
+    for c in a {
+        if c == BS {
+            backslashes += 1;
+            continue;
+        }
+        let n = if c == QT { backslashes * 2 + 1 } else { backslashes };
+        out.extend(std::iter::repeat_n(BS, n));
+        out.push(c);
+        backslashes = 0;
+    }
+    out.extend(std::iter::repeat_n(BS, backslashes * 2));
+    out.push(QT);
+}
+
+pub(crate) fn command_line(cmd: &Command) -> Vec<u16> {
+    let mut s = Vec::new();
+    quote(&cmd.program, &mut s);
+    for a in &cmd.args {
+        s.push(b' ' as u16);
+        quote(a, &mut s);
+    }
+    s.push(0);
+    s
+}
+
+/// The caller's environment plus the overrides, as a sorted UTF-16 block. We always
+/// pass a block: with none, the new logon session would build one from the profile
+/// of the (placeholder) netonly user.
+pub(crate) fn env_block(cmd: &Command) -> Vec<u16> {
+    let upper = |k: &OsStr| k.to_string_lossy().to_uppercase();
+    let mut vars: Vec<_> = std::env::vars_os().collect();
+    for (k, v) in &cmd.env {
+        vars.retain(|(ek, _)| upper(ek) != upper(k));
+        vars.push((k.clone(), v.clone()));
+    }
+    vars.sort_by_key(|(k, _)| upper(k));
+    let mut block = Vec::new();
+    for (k, v) in vars {
+        block.extend(k.encode_wide());
+        block.push(b'=' as u16);
+        block.extend(v.encode_wide());
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+fn kill_on_close_job() -> Result<Handle> {
+    let job = Handle(unsafe { CreateJobObjectW(null(), null()) });
+    if job.0.is_null() {
+        return Err(last_error("CreateJobObject"));
+    }
+    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let size = std::mem::size_of_val(&info) as u32;
+    if unsafe { SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, &info as *const _ as *const _, size) } == 0 {
+        return Err(last_error("SetInformationJobObject"));
+    }
+    Ok(job)
+}
+
+/// Create the links in the DOS device directory of the logon session of `process`.
+/// `\??` resolves to the directory of the caller's effective token, so we
+/// impersonate `process` while opening it. The links are created directly rather
+/// than with DefineDosDevice, which refuses names that also exist globally
+/// (`C:`, `COM1`) with ERROR_ACCESS_DENIED.
+fn create_links(process: HANDLE, maps: &[Mapping]) -> Result<Vec<Handle>> {
+    if maps.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut token = null_mut();
+    if unsafe { OpenProcessToken(process, TOKEN_DUPLICATE | TOKEN_IMPERSONATE | TOKEN_QUERY, &mut token) } == 0 {
+        return Err(last_error("OpenProcessToken"));
+    }
+    let token = Handle(token);
+    let mut imp = null_mut();
+    if unsafe { DuplicateToken(token.0, SecurityImpersonation, &mut imp) } == 0 {
+        return Err(last_error("DuplicateToken"));
+    }
+    let imp = Handle(imp);
+    if unsafe { SetThreadToken(null(), imp.0) } == 0 {
+        return Err(last_error("SetThreadToken"));
+    }
+    let mut dir = null_mut();
+    let status = with_unicode(&wide(r"\??"), |name| unsafe {
+        NtOpenDirectoryObject(&mut dir, DIRECTORY_TRAVERSE_AND_CREATE, &object_attributes(name, null_mut()))
+    });
+    unsafe { RevertToSelf() };
+    if status < 0 {
+        return Err(nt_error(r"opening the new logon session's \??", status));
+    }
+    let dir = Handle(dir);
+    let mut links = Vec::with_capacity(maps.len());
+    for m in maps {
+        let mut link = null_mut();
+        let status = with_unicode(&wide(&m.name), |name| {
+            with_unicode(&wide(&m.target), |target| unsafe {
+                NtCreateSymbolicLinkObject(&mut link, SYMBOLIC_LINK_ALL_ACCESS, &object_attributes(name, dir.0), target)
+            })
+        });
+        if status < 0 {
+            return Err(nt_error(&format!("defining {} -> {}", m.name, m.target), status));
+        }
+        links.push(Handle(link));
+    }
+    Ok(links)
+}
+pub(crate) fn spawn(cmd: &Command) -> Result<Child> {
+    let mut cmdline = command_line(cmd);
+    let env = env_block(cmd);
+    // With no directory the new session would start in System32.
+    let cwd = match &cmd.cwd {
+        Some(d) => d.clone(),
+        None => std::env::current_dir().map_err(|e| Error::io("current directory", e))?,
+    };
+    let cwd = wide(&cwd);
+
+    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
+    if cmd.console == Console::Inherit {
+        // The secondary logon service duplicates these into the new process.
+        si.dwFlags = STARTF_USESTDHANDLES;
+        unsafe {
+            si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+            si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+            si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+        }
+        flags |= CREATE_NO_WINDOW;
+    }
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+
+    // netonly: the user name and password are only used for outbound network
+    // logons; the process runs as the caller, in a fresh logon session.
+    let ok = unsafe {
+        CreateProcessWithLogonW(
+            wide("pwiso").as_ptr(),
+            wide(".").as_ptr(),
+            wide("").as_ptr(),
+            LOGON_NETCREDENTIALS_ONLY,
+            null(),
+            cmdline.as_mut_ptr(),
+            flags,
+            env.as_ptr() as *const _,
+            cwd.as_ptr(),
+            &si,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error(&format!("starting `{}`", cmd.program.to_string_lossy())));
+    }
+    let process = Handle(pi.hProcess);
+    let thread = Handle(pi.hThread);
+    let abort = |e: Error| {
+        unsafe { TerminateProcess(process.0, 1) };
+        e
+    };
+
+    let job = kill_on_close_job().map_err(abort)?;
+    if unsafe { AssignProcessToJobObject(job.0, process.0) } == 0 {
+        return Err(abort(last_error("AssignProcessToJobObject")));
+    }
+    let links = create_links(process.0, &cmd.maps).map_err(abort)?;
+    if unsafe { ResumeThread(thread.0) } == u32::MAX {
+        return Err(abort(last_error("ResumeThread")));
+    }
+    Ok(Child { pid: pi.dwProcessId, process, job, _links: links })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    fn argv(cmdline: &[u16]) -> Vec<OsString> {
+        use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+        let mut n = 0;
+        let list = unsafe { CommandLineToArgvW(cmdline.as_ptr(), &mut n) };
+        (0..n as usize)
+            .map(|i| unsafe {
+                let p = *list.add(i);
+                let len = (0..).take_while(|&j| *p.add(j) != 0).count();
+                OsString::from_wide(std::slice::from_raw_parts(p, len))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn arguments_survive_quoting() {
+        let args = ["plain", "with space", "q\"uote", "trail\\", "tr ail\\", "", "a\\\\\"b", "탭\t한글"];
+        let mut c = Command::new(r"C:\Program Files\x.exe");
+        c.args(args);
+        let back = argv(&command_line(&c));
+        assert_eq!(back[0], r"C:\Program Files\x.exe");
+        assert_eq!(back[1..], args.map(OsString::from));
+    }
+
+    #[test]
+    fn env_overrides_replace_case_insensitively() {
+        let mut c = Command::new("x");
+        c.env("path", "only-this").env("PWISO_NEW", "1");
+        let block = String::from_utf16(&env_block(&c)).unwrap();
+        let vars: Vec<&str> = block.split('\0').filter(|s| !s.is_empty()).collect();
+        let paths: Vec<_> = vars.iter().filter(|v| v.to_uppercase().starts_with("PATH=")).collect();
+        assert_eq!(paths, [&"path=only-this"]);
+        assert!(vars.contains(&"PWISO_NEW=1"));
+        assert!(block.ends_with("\0\0"));
+        let mut sorted = vars.clone();
+        sorted.sort_by_key(|v| v.split('=').next().unwrap().to_uppercase());
+        assert_eq!(vars, sorted);
+    }
+}

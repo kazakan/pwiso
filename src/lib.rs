@@ -1,0 +1,335 @@
+//! Run a Windows program with its own drive letters and device names.
+//!
+//! Some programs insist on a fixed drive letter (`Q:\data`) or a fixed serial
+//! port (`COM8`). Two copies of such a program can't run at the same time on one
+//! machine, because both would use the same folder and the same port. `pwiso`
+//! starts a program so that, inside it and every process it starts, chosen
+//! names point somewhere else:
+//!
+//! ```no_run
+//! use pwiso::{Command, Mapping};
+//!
+//! let mut child = Command::new(r"C:\app\app.exe")
+//!     .map(Mapping::folder("Q:", r"D:\runs\1")?)   // Q:\...  -> D:\runs\1\...
+//!     .map(Mapping::device("COM8", "COM12")?)     // COM8    -> COM12
+//!     .spawn()?;
+//! println!("pid {}", child.id());
+//! let code = child.wait()?;
+//! # Ok::<(), pwiso::Error>(())
+//! ```
+//!
+//! The program runs as the same user, on the same desktop, with the same rights:
+//! its windows are ordinary windows that other programs can see, capture and
+//! send input to. Nothing else on the machine sees the mapping.
+//!
+//! # How it works
+//!
+//! Drive letters and device names such as `COM8` are symbolic links in the
+//! object manager's DOS device directory (`\??`). Windows keeps one such
+//! directory per logon session, looked at before the global one
+//! (`\GLOBAL??`). [`Command::spawn`] starts the program suspended in a new logon
+//! session of the current user (the same mechanism as `runas /netonly`, which
+//! needs no administrator rights), creates the mappings as symbolic links in that
+//! session's directory, and resumes it. The links live as long as the [`Child`]. Child
+//! processes inherit the logon session, so they see the same mappings. The
+//! program is also put in a job object, so [`Child::kill`] and dropping the
+//! [`Child`] end it together with everything it started.
+//!
+//! # Limits
+//!
+//! * Outbound network logons (SMB shares, NTLM proxies) from the program use
+//!   placeholder credentials and fail; drives mapped with `net use` in the
+//!   caller's session are not visible inside.
+//! * Only names opened through `\??` are mapped: drive letters, `COM`/`LPT`
+//!   ports and other device names. TCP ports, named mutexes and the registry
+//!   are shared with every other process, as usual.
+//! * A program that lists serial ports (registry `HARDWARE\DEVICEMAP\SERIALCOMM`,
+//!   SetupAPI) still sees the real list.
+
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
+#[cfg(not(windows))]
+compile_error!("pwiso works on Windows only. On Linux, bubblewrap (`bwrap --bind`) or `unshare -m` do the same job.");
+
+mod sys;
+
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+/// Error from building a mapping or starting the program.
+#[derive(Debug)]
+pub struct Error {
+    message: String,
+    source: Option<std::io::Error>,
+}
+
+impl Error {
+    pub(crate) fn msg(message: impl Into<String>) -> Self {
+        Error { message: message.into(), source: None }
+    }
+
+    pub(crate) fn io(message: impl Into<String>, source: std::io::Error) -> Self {
+        Error { message: message.into(), source: Some(source) }
+    }
+
+    /// The Windows error code behind this error, if there is one.
+    pub fn raw_os_error(&self) -> Option<i32> {
+        self.source.as_ref().and_then(|e| e.raw_os_error())
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.source {
+            Some(e) => write!(f, "{}: {e}", self.message),
+            None => f.write_str(&self.message),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.as_ref().map(|e| e as _)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// One name that resolves to something else inside the program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mapping {
+    name: String,
+    target: String,
+}
+
+impl Mapping {
+    /// `name` (a drive letter such as `Q:`) shows the contents of the existing
+    /// folder `folder`.
+    pub fn folder(name: &str, folder: impl AsRef<Path>) -> Result<Self> {
+        let name = check_name(name)?;
+        let folder = folder.as_ref();
+        if !folder.is_dir() {
+            return Err(Error::msg(format!("folder `{}` does not exist", folder.display())));
+        }
+        let abs = std::fs::canonicalize(folder).map_err(|e| Error::io(format!("folder `{}`", folder.display()), e))?;
+        let abs = abs.to_string_lossy();
+        // canonicalize gives \\?\C:\... or \\?\UNC\server\share\...
+        let abs = abs.strip_prefix(r"\\?\").unwrap_or(&abs);
+        // Through \GLOBAL??, not \??: inside the program \?? is the mapped
+        // directory itself, so `C:=C:\x` or `COM8=COM9` + `COM9=COM8` would loop.
+        Ok(Mapping { name, target: format!(r"\GLOBAL??\{abs}") })
+    }
+
+    /// `name` opens the global device called `device` instead, e.g. `COM8` -> `COM12`.
+    pub fn device(name: &str, device: &str) -> Result<Self> {
+        let name = check_name(name)?;
+        let device = check_name(device).map_err(|_| Error::msg(format!("bad device name `{device}`")))?;
+        Ok(Mapping { name, target: format!(r"\GLOBAL??\{device}") })
+    }
+
+    /// `name` points at the NT object path `nt_path`, e.g. `\Device\NamedPipe\fake_com8`.
+    pub fn nt_path(name: &str, nt_path: &str) -> Result<Self> {
+        let name = check_name(name)?;
+        if !nt_path.starts_with('\\') || nt_path.starts_with(r"\\") {
+            return Err(Error::msg(format!("`{nt_path}` is not an NT path (it must start with a single \\)")));
+        }
+        Ok(Mapping { name, target: nt_path.to_string() })
+    }
+
+    /// Parse `NAME=TARGET` as the command line takes it. TARGET is an NT path if it
+    /// starts with a single `\`, a folder if it contains `:`, `\` or `/`, and a
+    /// device name otherwise.
+    pub fn parse(spec: &str) -> Result<Self> {
+        let (name, target) =
+            spec.split_once('=').ok_or_else(|| Error::msg(format!("`{spec}`: expected NAME=TARGET, e.g. Q:=D:\\data or COM8=COM12")))?;
+        if target.is_empty() {
+            return Err(Error::msg(format!("`{spec}`: empty TARGET")));
+        }
+        if target.starts_with('\\') && !target.starts_with(r"\\") {
+            Mapping::nt_path(name, target)
+        } else if target.contains([':', '\\', '/']) {
+            Mapping::folder(name, target)
+        } else {
+            Mapping::device(name, target)
+        }
+    }
+
+    /// The name as the program uses it, upper case (`Q:`, `COM8`).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The NT path the name resolves to inside the program.
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+}
+
+/// `q:` -> `Q:`, `com8` -> `COM8`. A name is one path component; `X:` must be a letter.
+fn check_name(name: &str) -> Result<String> {
+    let n = name.trim().trim_end_matches('\\').to_ascii_uppercase();
+    let bad = n.is_empty()
+        || n.contains(['\\', '/', '=', '"', '*', '?', '<', '>', '|'])
+        || (n.contains(':') && !(n.len() == 2 && n.as_bytes()[0].is_ascii_alphabetic() && n.ends_with(':')));
+    if bad {
+        return Err(Error::msg(format!("bad NAME `{name}` (want a drive letter like Q: or a device name like COM8)")));
+    }
+    Ok(n)
+}
+
+/// How the program's standard handles are set up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Console {
+    /// The program gets the caller's stdin, stdout and stderr; a console program
+    /// gets no console window of its own. GUI programs are not affected.
+    #[default]
+    Inherit,
+    /// A console program gets a new console window.
+    New,
+}
+
+/// A program to start with mappings, in the manner of [`std::process::Command`].
+#[derive(Debug, Clone)]
+pub struct Command {
+    program: OsString,
+    args: Vec<OsString>,
+    maps: Vec<Mapping>,
+    env: Vec<(OsString, OsString)>,
+    cwd: Option<PathBuf>,
+    console: Console,
+}
+
+impl Command {
+    pub fn new(program: impl AsRef<OsStr>) -> Self {
+        Command { program: program.as_ref().to_owned(), args: vec![], maps: vec![], env: vec![], cwd: None, console: Console::Inherit }
+    }
+
+    pub fn arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
+        self.args.push(arg.as_ref().to_owned());
+        self
+    }
+
+    pub fn args<I, S>(&mut self, args: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.args.extend(args.into_iter().map(|a| a.as_ref().to_owned()));
+        self
+    }
+
+    /// Add a mapping. A later mapping of the same name wins.
+    pub fn map(&mut self, mapping: Mapping) -> &mut Self {
+        self.maps.retain(|m| m.name != mapping.name);
+        self.maps.push(mapping);
+        self
+    }
+
+    /// Set an environment variable for the program (on top of the caller's environment).
+    pub fn env(&mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> &mut Self {
+        self.env.push((key.as_ref().to_owned(), value.as_ref().to_owned()));
+        self
+    }
+
+    /// Working directory of the program. Default: the caller's.
+    pub fn current_dir(&mut self, dir: impl AsRef<Path>) -> &mut Self {
+        self.cwd = Some(dir.as_ref().to_owned());
+        self
+    }
+
+    pub fn console(&mut self, console: Console) -> &mut Self {
+        self.console = console;
+        self
+    }
+
+    /// The mappings, in the order they are defined.
+    pub fn mappings(&self) -> &[Mapping] {
+        &self.maps
+    }
+
+    /// Start the program. It is running (resumed) when this returns.
+    pub fn spawn(&self) -> Result<Child> {
+        sys::spawn(self).map(|inner| Child { inner })
+    }
+}
+
+/// A running program started by [`Command::spawn`].
+///
+/// Dropping it, or [`Child::kill`], ends the program and every process it
+/// started (they share a job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
+/// To let it run on, call [`Child::wait`] first.
+pub struct Child {
+    inner: sys::Child,
+}
+
+impl Child {
+    /// Process id of the program.
+    pub fn id(&self) -> u32 {
+        self.inner.pid
+    }
+
+    /// Wait for the program to exit and return its exit code. Processes it
+    /// started are left alone until the `Child` is dropped.
+    pub fn wait(&mut self) -> Result<u32> {
+        self.inner.wait(None).map(|c| c.expect("infinite wait returned"))
+    }
+
+    /// The exit code if the program has exited, without waiting.
+    pub fn try_wait(&mut self) -> Result<Option<u32>> {
+        self.inner.wait(Some(0))
+    }
+
+    /// End the program and everything it started, with exit code 1.
+    pub fn kill(&mut self) -> Result<()> {
+        self.inner.kill()
+    }
+}
+
+impl fmt::Debug for Child {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Child").field("pid", &self.inner.pid).finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_normalised() {
+        assert_eq!(check_name("q:").unwrap(), "Q:");
+        assert_eq!(check_name(" com8 ").unwrap(), "COM8");
+        assert_eq!(check_name("Q:\\").unwrap(), "Q:");
+        for bad in ["", "1:", "QQ:", "a\\b", "a/b", "C:x", "x=y"] {
+            assert!(check_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn parse_picks_the_kind_of_target() {
+        let tmp = std::env::temp_dir();
+        let m = Mapping::parse(&format!("q:={}", tmp.display())).unwrap();
+        assert_eq!(m.name(), "Q:");
+        assert!(m.target().starts_with(r"\GLOBAL??\") && !m.target().contains(r"\\?\"), "{}", m.target());
+
+        let m = Mapping::parse("com8=com12").unwrap();
+        assert_eq!((m.name(), m.target()), ("COM8", r"\GLOBAL??\COM12"));
+
+        let m = Mapping::parse(r"COM8=\Device\NamedPipe\x").unwrap();
+        assert_eq!(m.target(), r"\Device\NamedPipe\x");
+
+        assert!(Mapping::parse("Q:").is_err());
+        assert!(Mapping::parse("Q:=").is_err());
+        assert!(Mapping::parse(r"Q:=C:\definitely\not\here\pwiso").is_err());
+        assert!(Mapping::nt_path("COM8", r"\\server\share").is_err());
+    }
+
+    #[test]
+    fn later_mapping_of_a_name_wins() {
+        let mut c = Command::new("x");
+        c.map(Mapping::device("COM8", "COM1").unwrap()).map(Mapping::device("com8", "COM2").unwrap());
+        assert_eq!(c.mappings().len(), 1);
+        assert_eq!(c.mappings()[0].target(), r"\GLOBAL??\COM2");
+    }
+}
