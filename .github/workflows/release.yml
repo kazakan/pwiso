@@ -76,6 +76,7 @@ jobs:
           & $exe --version
           & $exe run -q -- cmd /c exit 5
           if ($LASTEXITCODE -ne 5) { throw "expected exit code 5, got $LASTEXITCODE" }
+          exit 0  # the runner would otherwise fail the step with the last exit code (5)
       - uses: actions/upload-artifact@v7
         with:
           name: windows-zips
@@ -134,3 +135,4 @@ jobs:
           }
           cargo publish --locked
           if ($LASTEXITCODE -ne 0) { throw "cargo publish failed" }
+
