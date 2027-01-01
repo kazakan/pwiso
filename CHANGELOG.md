@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `--temp DIR` (`Command::temp_dir`): a temporary folder of its own for the program.
+- `--wait-tree` (`Child::wait_all`): wait for the program and everything it started.
+- `--timeout SECS`: end the program tree after a time limit; exit code 124.
+- Job limits for the program tree: `--memory-limit`, `--cpu-rate`, `--cpus`,
+  `--max-processes`, `--no-clipboard` and `--private-atoms`, with matching
+  `Command` methods.
+- `Child::wait_timeout` and `Child::process_ids` (every process in the tree).
+
+### Fixed
+
+- Starting several programs at once no longer fails with "An instance of the
+  service is already running" while the Secondary Logon service is starting up.
+
 ## [0.1.0] - 2026-12-12
 
 ### Added

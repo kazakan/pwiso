@@ -56,7 +56,21 @@ pwiso run [options] -- PROGRAM [ARGS]...
 | `-e`, `--env KEY=VALUE` | Set an environment variable for PROGRAM. Repeatable. |
 | `-C`, `--cwd DIR` | Working directory for PROGRAM. Default: the current one. |
 | `--new-console` | Give a console PROGRAM its own console window instead of pwiso's stdin, stdout and stderr. |
+| `--temp DIR` | Point `TMP` and `TEMP` at `DIR` (created if missing), so copies don't share temporary files. |
+| `--wait-tree` | Wait until PROGRAM and every process it started have exited, not just PROGRAM. For launchers that start the real program and exit. |
+| `--timeout SECS` | End PROGRAM and everything it started after `SECS` seconds, and exit with 124. |
 | `-q`, `--quiet` | Don't print `pwiso: pid N` to stderr. |
+
+Limits apply to PROGRAM and everything it starts, together:
+
+| Option | Meaning |
+| --- | --- |
+| `--memory-limit SIZE` | Cap on committed memory, e.g. `512M`, `2G`. Allocations beyond it fail. |
+| `--cpu-rate PERCENT` | Cap on CPU time, 1 to 100 percent of the whole machine. |
+| `--cpus LIST` | Run only on these logical CPUs, e.g. `0,2-3`. |
+| `--max-processes N` | At most `N` processes at once; starting more fails. |
+| `--no-clipboard` | No reading or writing the clipboard, so a copy can't see or overwrite what another copied. |
+| `--private-atoms` | A global atom table of its own (`GlobalAddAtom`, DDE) instead of the desktop's. |
 
 `NAME` is a drive letter (`Q:`) or a device name (`COM8`, `LPT1`, or any other
 name a program opens as `\\.\NAME`). `TARGET` is one of:
@@ -73,7 +87,8 @@ program `E:\copy-of-d` as its D: drive.
 pwiso prints the program's process id to stderr, waits for it and exits with its
 exit code. If pwiso itself fails (bad arguments, the program can't start) it exits
 with 125. When pwiso ends or is killed, the program and every process it started
-end too, so a test runner can clean up by killing pwiso.
+end too, so a test runner can clean up by killing pwiso. Without `--wait-tree`,
+processes PROGRAM leaves running are ended when it exits.
 
 The program gets pwiso's stdin, stdout and stderr, so console programs work in
 pipes and scripts as usual.
@@ -95,6 +110,11 @@ let exit_code = child.wait()?;
 ```
 
 Dropping the `Child` (or `Child::kill`) ends the program and everything it started.
+`Command` also has `temp_dir`, `memory_limit`, `cpu_rate`, `cpu_affinity`,
+`max_processes`, `block_clipboard` and `private_global_atoms`; `Child` has
+`wait_timeout`, `wait_all` (the whole tree) and `process_ids`, which lists every
+process in the tree, handy for finding the windows of a program that opens them
+from a child process.
 
 ## How it works
 
@@ -114,7 +134,7 @@ pwiso:
    directory while impersonating the new process); targets are looked up in
    `\GLOBAL??`, so mappings never chain into each other;
 3. puts the process in a job object that kills it, and what it starts, when pwiso
-   goes away;
+   goes away, and that carries the memory, CPU, process and clipboard limits;
 4. resumes it.
 
 Child processes inherit the logon session and therefore the mappings. Because the
@@ -130,6 +150,8 @@ them: Win32, the C runtime, .NET, Java, 32-bit and 64-bit programs alike.
 - **Only names in `\??`.** TCP and UDP ports, named mutexes, shared memory, the
   registry and `%APPDATA%` are shared with every other process, as usual. A
   program that allows only one running copy (through a named mutex) still does.
+  `--temp` covers programs that use the temporary folder; `--env` can point other
+  variables elsewhere, for programs that read them.
 - **Port lists.** A program that lists serial ports (registry
   `HARDWARE\DEVICEMAP\SERIALCOMM`, SetupAPI) still sees the real list, without
   mapped names that don't exist globally.
