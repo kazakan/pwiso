@@ -234,7 +234,9 @@ fn end_to_end_with_real_accounts() {
     // environment, which another test changes.
     let mut win = Command::new(env!("CARGO_BIN_EXE_pwiso"))
         .env("PWISO_ACCOUNT_STORE", &store.0)
-        .args(["run", "-q", "--account", "pwt-2", "-C", r"C:\", "--", "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .args(["run", "-q", "--account", "pwt-2", "--grant"])
+        .arg(&shared.0)
+        .args(["-C", r"C:\", "--", "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&form)
         .spawn()
         .unwrap();
