@@ -24,6 +24,9 @@ options:
                          TARGET is an existing folder (Q:=D:\\runs\\1), another
                          device name (COM8=COM12) or an NT path starting with a
                          single \\ (COM8=\\Device\\NamedPipe\\fake_com8). Repeatable.
+      --map-copy NAME=DIR  like --map, but to a fresh copy of the folder DIR, made
+                         for this run and removed afterwards. Repeatable.
+      --keep-copies      keep the --map-copy folders afterwards (printed to stderr).
   -e, --env KEY=VALUE    set an environment variable for PROGRAM. Repeatable.
   -C, --cwd DIR          working directory for PROGRAM (default: the current one).
       --new-console      give a console PROGRAM its own console window instead of
@@ -41,6 +44,8 @@ limits (for PROGRAM and everything it starts, together):
       --max-processes N    at most N processes at once; more fail to start.
       --no-clipboard       no reading or writing the clipboard.
       --private-atoms      own global atom table (GlobalAddAtom, DDE).
+      --protect-system     no changing system parameters or display settings, no
+                           new desktops, no logging off or shutting down.
 
   -q, --quiet            don't print `pwiso: pid N` to stderr.
   -h, --help             show this help.
@@ -92,6 +97,11 @@ fn main() -> ExitCode {
     };
     if !opts.quiet {
         eprintln!("pwiso: pid {}", child.id());
+    }
+    if opts.cmd.keeps_copies() {
+        for dir in child.copies() {
+            eprintln!("pwiso: copy kept at {}", dir.display());
+        }
     }
     let waited = match (opts.wait_tree, opts.timeout) {
         (true, t) => child.wait_all(t),
@@ -159,6 +169,8 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
         Some(other) => return Err(format!("unknown command `{other}`")),
     }
     let mut maps = vec![];
+    let mut copies: Vec<(String, String)> = vec![];
+    let mut keep_copies = false;
     let mut env = vec![];
     let mut cwd = None;
     let mut console = Console::Inherit;
@@ -167,7 +179,7 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
     let mut timeout = None;
     let mut temp = None;
     let (mut memory, mut cpu_rate, mut cpus, mut max_processes) = (None, None, None, None);
-    let (mut no_clipboard, mut private_atoms) = (false, false);
+    let (mut no_clipboard, mut private_atoms, mut protect_system) = (false, false, false);
     loop {
         let Some(a) = it.next() else { return Err("missing `-- PROGRAM`".into()) };
         let a = a.into_string().map_err(|a| format!("bad option `{}`", a.to_string_lossy()))?;
@@ -178,6 +190,15 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
         match a.as_str() {
             "--" => break,
             "-m" | "--map" => maps.push(Mapping::parse(&value("--map")?).map_err(|e| format!("--map {e}"))?),
+            "--map-copy" => {
+                let v = value("--map-copy")?;
+                let (n, d) = v
+                    .split_once('=')
+                    .filter(|(n, d)| !n.is_empty() && !d.is_empty())
+                    .ok_or_else(|| format!("--map-copy `{v}`: expected NAME=DIR"))?;
+                copies.push((n.to_string(), d.to_string()));
+            }
+            "--keep-copies" => keep_copies = true,
             "-e" | "--env" => {
                 let v = value("--env")?;
                 let (k, val) =
@@ -210,6 +231,7 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
             }
             "--no-clipboard" => no_clipboard = true,
             "--private-atoms" => private_atoms = true,
+            "--protect-system" => protect_system = true,
             "-h" | "--help" => return Ok(Parsed::Help),
             other => return Err(format!("unknown option `{other}`")),
         }
@@ -220,6 +242,10 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
     for m in maps {
         cmd.map(m);
     }
+    for (n, d) in copies {
+        cmd.map_copy(&n, d).map_err(|e| format!("--map-copy {e}"))?;
+    }
+    cmd.keep_copies(keep_copies);
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -241,7 +267,7 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
     if let Some(n) = max_processes {
         cmd.max_processes(n).map_err(|e| format!("--max-processes: {e}"))?;
     }
-    cmd.block_clipboard(no_clipboard).private_global_atoms(private_atoms);
+    cmd.block_clipboard(no_clipboard).private_global_atoms(private_atoms).protect_system(protect_system);
     Ok(Parsed::Run(Box::new(Options { cmd, quiet, wait_tree, timeout })))
 }
 
@@ -263,6 +289,19 @@ mod tests {
         assert!(o.quiet);
         let names: Vec<_> = o.cmd.mappings().iter().map(|m| (m.name(), m.target())).collect();
         assert_eq!(names, [("COM8", r"\GLOBAL??\COM12"), ("Q:", r"\Device\X")]);
+    }
+
+    #[test]
+    fn map_copy_and_keep_copies() {
+        let tmp = std::env::temp_dir();
+        let Ok(Parsed::Run(o)) = p(&["run", "--map-copy", &format!("q:={}", tmp.display()), "--keep-copies", "--", "a"]) else { panic!() };
+        assert!(o.cmd.keeps_copies());
+        assert!(o.cmd.mappings().is_empty(), "copies become mappings only when the program starts");
+    }
+
+    #[test]
+    fn protect_system_flag() {
+        assert!(matches!(p(&["run", "--protect-system", "--", "a"]), Ok(Parsed::Run(_))));
     }
 
     #[test]
@@ -300,6 +339,8 @@ mod tests {
             &["run", "--cpus", "3-1", "--", "a"],
             &["run", "--memory-limit", "lots", "--", "a"],
             &["run", "--max-processes", "0", "--", "a"],
+            &["run", "--map-copy", "Q:", "--", "a"],
+            &["run", "--map-copy", r"Q:=C:\no\such\folder\pwiso", "--", "a"],
         ] {
             assert!(p(bad).is_err(), "{bad:?}");
         }

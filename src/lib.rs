@@ -200,6 +200,15 @@ pub struct Command {
     console: Console,
     pub(crate) temp_dir: Option<PathBuf>,
     pub(crate) limits: Limits,
+    copies: Vec<CopySpec>,
+    keep_copies: bool,
+}
+
+/// A folder to copy for each run (see [`Command::map_copy`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CopySpec {
+    name: String,
+    source: PathBuf,
 }
 
 /// Limits for the program and everything it starts, enforced by its job object.
@@ -211,6 +220,7 @@ pub(crate) struct Limits {
     pub(crate) processes: Option<u32>,
     pub(crate) block_clipboard: bool,
     pub(crate) private_atoms: bool,
+    pub(crate) protect_system: bool,
 }
 
 impl Command {
@@ -224,6 +234,8 @@ impl Command {
             console: Console::Inherit,
             temp_dir: None,
             limits: Limits::default(),
+            copies: vec![],
+            keep_copies: false,
         }
     }
 
@@ -243,6 +255,7 @@ impl Command {
 
     /// Add a mapping. A later mapping of the same name wins.
     pub fn map(&mut self, mapping: Mapping) -> &mut Self {
+        self.copies.retain(|c| c.name != mapping.name);
         self.maps.retain(|m| m.name != mapping.name);
         self.maps.push(mapping);
         self
@@ -262,6 +275,44 @@ impl Command {
 
     pub fn console(&mut self, console: Console) -> &mut Self {
         self.console = console;
+        self
+    }
+
+    /// Map `name` (a drive letter) to a fresh copy of the folder `source`, made when
+    /// the program starts and removed when the [`Child`] is dropped. Every run starts
+    /// from the same files, and the original is never changed. The copy is made under
+    /// the system temporary folder. A later mapping of the same name wins.
+    pub fn map_copy(&mut self, name: &str, source: impl AsRef<Path>) -> Result<&mut Self> {
+        let name = check_name(name)?;
+        let source = source.as_ref();
+        if !source.is_dir() {
+            return Err(Error::msg(format!("folder `{}` does not exist", source.display())));
+        }
+        self.maps.retain(|m| m.name != name);
+        self.copies.retain(|c| c.name != name);
+        self.copies.push(CopySpec { name, source: source.to_owned() });
+        Ok(self)
+    }
+
+    /// Keep the folders made by [`Command::map_copy`] after the program ends, e.g. to
+    /// look at what a failed test left behind. [`Child::copies`] says where they are.
+    pub fn keep_copies(&mut self, yes: bool) -> &mut Self {
+        self.keep_copies = yes;
+        self
+    }
+
+    /// Whether [`Command::keep_copies`] is on.
+    pub fn keeps_copies(&self) -> bool {
+        self.keep_copies
+    }
+
+    /// Stop the program changing machine-wide settings that every other program
+    /// sees: system parameters (`SystemParametersInfo`: mouse, keyboard, fonts,
+    /// wallpaper, ...), display settings (`ChangeDisplaySettings`: resolution), new
+    /// desktops (`CreateDesktop`, `SwitchDesktop`), and logging off or shutting down
+    /// (`ExitWindowsEx`). The calls fail with an access-denied error.
+    pub fn protect_system(&mut self, yes: bool) -> &mut Self {
+        self.limits.protect_system = yes;
         self
     }
 
@@ -331,7 +382,67 @@ impl Command {
 
     /// Start the program. It is running (resumed) when this returns.
     pub fn spawn(&self) -> Result<Child> {
-        sys::spawn(self).map(|inner| Child { inner })
+        let mut copies = Copies { dirs: vec![], keep: self.keep_copies };
+        let mut cmd = self.clone();
+        for c in &self.copies {
+            let dir = copy_target(&c.name);
+            copies.dirs.push(dir.clone());
+            copy_dir(&c.source, &dir).map_err(|e| Error::io(format!("copying `{}` to `{}`", c.source.display(), dir.display()), e))?;
+            cmd.maps.push(Mapping::folder(&c.name, &dir)?);
+        }
+        let inner = sys::spawn(&cmd)?;
+        Ok(Child { inner, copies })
+    }
+}
+
+/// A new, unused folder name under the system temporary folder.
+fn copy_target(name: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let tag: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let base = std::env::temp_dir();
+    loop {
+        let dir = base.join(format!("pwiso-{}-{}-{tag}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        if !dir.exists() {
+            return dir;
+        }
+    }
+}
+
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Folders made by `map_copy`; removed on drop unless kept.
+struct Copies {
+    dirs: Vec<PathBuf>,
+    keep: bool,
+}
+
+impl Drop for Copies {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        for dir in &self.dirs {
+            // The job was just closed; its processes may take a moment to let go of files.
+            for _ in 0..50 {
+                if std::fs::remove_dir_all(dir).is_ok() || !dir.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
     }
 }
 
@@ -341,7 +452,9 @@ impl Command {
 /// started (they share a job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
 /// To let it run on, call [`Child::wait`] first.
 pub struct Child {
+    // Declared first so it is dropped first: the program tree ends before its copies go.
     inner: sys::Child,
+    copies: Copies,
 }
 
 impl Child {
@@ -384,6 +497,11 @@ impl Child {
     /// Useful to find the windows of a program that opens them from a child process.
     pub fn process_ids(&self) -> Result<Vec<u32>> {
         self.inner.process_ids()
+    }
+
+    /// The folders made by [`Command::map_copy`], in the order of the calls.
+    pub fn copies(&self) -> &[PathBuf] {
+        &self.copies.dirs
     }
 
     /// The exit code if the program has exited, without waiting.
