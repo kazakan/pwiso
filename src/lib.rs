@@ -35,18 +35,33 @@
 //! program is also put in a job object, so [`Child::kill`] and dropping the
 //! [`Child`] end it together with everything it started.
 //!
+//! # Beyond mappings
+//!
+//! [`Command`] can also keep other resources apart: a fresh copy of a folder for
+//! each run ([`Command::map_copy`]), a temporary folder ([`Command::temp_dir`]), a
+//! minimal environment ([`Command::clean_env`]), job limits
+//! ([`Command::memory_limit`], [`Command::cpu_rate`], [`Command::cpu_affinity`],
+//! [`Command::max_processes`]), UI restrictions ([`Command::block_clipboard`],
+//! [`Command::private_global_atoms`], [`Command::isolate_windows`],
+//! [`Command::protect_system`]), no crash dialogs ([`Command::no_crash_dialog`])
+//! and, with a test account ([`Command::account`], the [`accounts`] module), its
+//! own `HKEY_CURRENT_USER` and user folders.
+//!
 //! # Limits
 //!
 //! * Outbound network logons (SMB shares, NTLM proxies) from the program use
 //!   placeholder credentials and fail; drives mapped with `net use` in the
 //!   caller's session are not visible inside.
 //! * Only names opened through `\??` are mapped: drive letters, `COM`/`LPT`
-//!   ports and other device names. TCP ports, named mutexes and the registry
-//!   are shared with every other process, as usual.
+//!   ports and other device names. TCP ports, named mutexes and
+//!   `HKEY_LOCAL_MACHINE` are shared with every other process, as usual; so are
+//!   `HKEY_CURRENT_USER` and `AppData`, unless the program runs as a test account.
+//! * The command line can be at most 1023 characters.
 //! * A program that lists serial ports (registry `HARDWARE\DEVICEMAP\SERIALCOMM`,
 //!   SetupAPI) still sees the real list.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
+#![warn(missing_docs)]
 
 #[cfg(not(windows))]
 compile_error!("pwiso works on Windows only. On Linux, bubblewrap (`bwrap --bind`) or `unshare -m` do the same job.");
@@ -95,6 +110,7 @@ impl std::error::Error for Error {
     }
 }
 
+/// Result of pwiso operations.
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// One name that resolves to something else inside the program.
@@ -276,6 +292,9 @@ pub(crate) struct Limits {
 }
 
 impl Command {
+    /// A command for `program`: a path, or a name looked up the way `CreateProcess`
+    /// does. No mappings, arguments or limits yet; the caller's environment and
+    /// working directory.
     pub fn new(program: impl AsRef<OsStr>) -> Self {
         Command {
             program: program.as_ref().to_owned(),
@@ -296,11 +315,13 @@ impl Command {
         }
     }
 
+    /// Add one argument. It is quoted for the program as needed.
     pub fn arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
         self.args.push(arg.as_ref().to_owned());
         self
     }
 
+    /// Add several arguments.
     pub fn args<I, S>(&mut self, args: I) -> &mut Self
     where
         I: IntoIterator<Item = S>,
@@ -330,6 +351,8 @@ impl Command {
         self
     }
 
+    /// How a console program gets its console: pwiso's stdin, stdout and stderr
+    /// ([`Console::Inherit`], the default) or a new console window ([`Console::New`]).
     pub fn console(&mut self, console: Console) -> &mut Self {
         self.console = console;
         self
@@ -471,7 +494,7 @@ impl Command {
     }
 
     /// Keep the program away from the clipboard: it can neither read what others
-    /// copied nor replace it.
+    /// copied nor put its own data there. Windows still lets it empty the clipboard.
     pub fn block_clipboard(&mut self, yes: bool) -> &mut Self {
         self.limits.block_clipboard = yes;
         self

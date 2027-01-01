@@ -123,6 +123,23 @@ fn com_port_maps_to_another_device() {
 }
 
 #[test]
+fn com_port_maps_to_a_real_device() {
+    // NUL stands in for a real driver-backed device: opening COM8 opens it.
+    let o = run(&["run", "-q", "-m", "COM8=NUL", "--", "cmd", "/c", "echo to the device> COM8 && echo written"]);
+    assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("written"), "{o:?}");
+}
+
+#[test]
+fn new_console_gives_the_program_its_own_console() {
+    let dir = TempDir::new("newcon");
+    let file = dir.0.join("ran.txt");
+    let o = run(&["run", "-q", "--new-console", "--", "cmd", "/c", &format!("echo on screen& echo ran> {}", file.display())]);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "", "output goes to the new console, not to pwiso's stdout");
+    assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), "ran");
+}
+
+#[test]
 fn two_instances_run_side_by_side_with_their_own_folders() {
     let (a, b) = (TempDir::new("inst-a"), TempDir::new("inst-b"));
     let spawn = |dir: &TempDir, id: &str| {
