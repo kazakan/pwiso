@@ -176,8 +176,8 @@ fn end_to_end_with_real_accounts() {
 
     // Own user folders and AppData.
     let (p1, p2) = (
-        text(&run_as(&store.0, "pwt-1", &[], "echo %USERPROFILE%|%APPDATA%")).0,
-        text(&run_as(&store.0, "pwt-2", &[], "echo %USERPROFILE%|%APPDATA%")).0,
+        text(&run_as(&store.0, "pwt-1", &[], "echo %USERPROFILE% & echo %APPDATA%")).0,
+        text(&run_as(&store.0, "pwt-2", &[], "echo %USERPROFILE% & echo %APPDATA%")).0,
     );
     let mine = std::env::var("USERPROFILE").unwrap();
     assert!(p1.contains("pwt-1") && p2.contains("pwt-2") && !p1.contains(&mine), "{p1} / {p2}");
