@@ -111,7 +111,6 @@ extern "system" {
     ) -> i32;
     fn ConvertSidToStringSidW(sid: *const c_void, out: *mut *mut u16) -> i32;
     fn CreateWellKnownSid(kind: i32, domain: *const c_void, sid: *mut c_void, len: *mut u32) -> i32;
-    fn LogonUserW(user: *const u16, domain: *const u16, password: *const u16, logon_type: u32, provider: u32, token: *mut HANDLE) -> i32;
     fn RegSetKeyValueW(key: isize, subkey: *const u16, value: *const u16, kind: u32, data: *const c_void, len: u32) -> i32;
     fn RegDeleteKeyValueW(key: isize, subkey: *const u16, value: *const u16) -> i32;
 }
@@ -120,8 +119,6 @@ extern "system" {
 extern "system" {
     fn CreateProfile(sid: *const u16, name: *const u16, path: *mut u16, len: u32) -> i32;
     fn DeleteProfileW(sid: *const u16, path: *const u16, machine: *const u16) -> i32;
-    fn CreateEnvironmentBlock(env: *mut *mut c_void, token: HANDLE, inherit: i32) -> i32;
-    fn DestroyEnvironmentBlock(env: *mut c_void) -> i32;
 }
 
 #[link(name = "bcrypt")]
@@ -135,7 +132,6 @@ const NERR_USER_EXISTS: u32 = 2224;
 const NERR_USER_NOT_FOUND: u32 = 2221;
 const ERROR_MEMBER_IN_ALIAS: u32 = 1378;
 const WIN_BUILTIN_USERS_SID: i32 = 27;
-const LOGON32_LOGON_INTERACTIVE: u32 = 2;
 
 fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain(Some(0)).collect()
@@ -419,38 +415,104 @@ pub fn delete(prefix: Option<&str>) -> Result<Vec<String>> {
     Ok(done)
 }
 
+/// Environment variables, as key/value pairs.
+pub(crate) type Vars = Vec<(std::ffi::OsString, std::ffi::OsString)>;
+
 /// The environment Windows gives `name` at sign-in (its own USERPROFILE, APPDATA,
-/// TEMP, ...), as key/value pairs.
-pub(crate) fn environment(name: &str, password: &str) -> Result<Vec<(std::ffi::OsString, std::ffi::OsString)>> {
-    let mut token = null_mut();
-    if unsafe { LogonUserW(wide(name).as_ptr(), wide(".").as_ptr(), wide(password).as_ptr(), LOGON32_LOGON_INTERACTIVE, 0, &mut token) }
-        == 0
-    {
-        return Err(last_error(&format!("signing in test account `{name}`")));
+/// TEMP, ...), as key/value pairs. Read from `cmd /c set` started as the account with
+/// no environment of ours, the one way to get it without an administrator (a token
+/// from LogonUser has no profile loaded, so CreateEnvironmentBlock gives the Default
+/// profile''s). Cached: it doesn''t change while we run.
+pub(crate) fn environment(name: &str, password: &str) -> Result<Vars> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<HashMap<String, Vars>>> = Mutex::new(None);
+    if let Some(v) = CACHE.lock().unwrap().as_ref().and_then(|c| c.get(name)) {
+        return Ok(v.clone());
     }
-    let mut block = null_mut();
-    let ok = unsafe { CreateEnvironmentBlock(&mut block, token, 0) };
-    unsafe { CloseHandle(token) };
-    if ok == 0 {
-        return Err(last_error(&format!("building the environment of `{name}`")));
+    let out = run_set(name, password)?;
+    let vars: Vars = out
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .filter(|(k, _)| !k.is_empty())
+        .map(|(k, v)| (k.into(), v.trim_end_matches('\r').into()))
+        .collect();
+    if !vars.iter().any(|(k, _)| k.eq_ignore_ascii_case("USERPROFILE")) {
+        return Err(Error::msg(format!("could not read the environment of `{name}`")));
     }
-    let mut vars = vec![];
-    let mut p = block as *const u16;
-    loop {
-        let s = from_wide(p);
-        if s.is_empty() {
-            break;
-        }
-        p = unsafe { p.add(s.encode_utf16().count() + 1) };
-        // Skip the hidden "=C:=C:\..." entries.
-        if let Some((k, v)) = s.split_once('=').filter(|(k, _)| !k.is_empty()) {
-            vars.push((k.into(), v.into()));
-        }
-    }
-    unsafe { DestroyEnvironmentBlock(block) };
+    CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(name.to_string(), vars.clone());
     Ok(vars)
 }
 
+fn run_set(name: &str, password: &str) -> Result<String> {
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessWithLogonW, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
+    };
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreatePipe(read: *mut HANDLE, write: *mut HANDLE, sa: *const SECURITY_ATTRIBUTES, size: u32) -> i32;
+        fn ReadFile(file: HANDLE, buf: *mut u8, len: u32, read: *mut u32, overlapped: *mut c_void) -> i32;
+    }
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: 1,
+    };
+    let (mut read, mut write) = (null_mut(), null_mut());
+    if unsafe { CreatePipe(&mut read, &mut write, &sa, 0) } == 0 {
+        return Err(last_error("CreatePipe"));
+    }
+    unsafe { SetHandleInformation(read, HANDLE_FLAG_INHERIT, 0) };
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let mut cmdline = wide(format!(r#""{root}\System32\cmd.exe" /d /u /c set"#));
+    let cwd = wide(format!(r"{root}\System32"));
+    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = write;
+    si.hStdError = write;
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        CreateProcessWithLogonW(
+            wide(name).as_ptr(),
+            wide(".").as_ptr(),
+            wide(password).as_ptr(),
+            1, // LOGON_WITH_PROFILE
+            null(),
+            cmdline.as_mut_ptr(),
+            CREATE_NO_WINDOW,
+            null(), // the account's own environment
+            cwd.as_ptr(),
+            &si,
+            &mut pi,
+        )
+    };
+    unsafe { CloseHandle(write) };
+    if ok == 0 {
+        let e = last_error(&format!("signing in test account `{name}`"));
+        unsafe { CloseHandle(read) };
+        return Err(e);
+    }
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let mut n = 0u32;
+        if unsafe { ReadFile(read, buf.as_mut_ptr(), buf.len() as u32, &mut n, null_mut()) } == 0 || n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buf[..n as usize]);
+    }
+    unsafe {
+        WaitForSingleObject(pi.hProcess, 10_000);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        CloseHandle(read);
+    }
+    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    Ok(String::from_utf16_lossy(&units))
+}
 /// Give `name` modify rights on `dir` and everything in it (for folders pwiso makes
 /// for a run: --map-copy copies and the --temp folder).
 pub(crate) fn grant(name: &str, dir: &std::path::Path) -> Result<()> {
