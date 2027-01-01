@@ -224,7 +224,16 @@ pub(crate) fn command_line(cmd: &Command) -> Vec<u16> {
 /// of the (placeholder) netonly user.
 pub(crate) fn env_block(cmd: &Command) -> Vec<u16> {
     let upper = |k: &OsStr| k.to_string_lossy().to_uppercase();
-    let mut vars: Vec<_> = std::env::vars_os().collect();
+    let mut vars: Vec<_> = match &cmd.base_env {
+        Some(v) => v.clone(),
+        None => std::env::vars_os().collect(),
+    };
+    if cmd.clean_env {
+        vars.retain(|(k, _)| crate::CLEAN_ENV_KEEP.contains(&upper(k).as_str()));
+        let root = vars.iter().find(|(k, _)| upper(k) == "SYSTEMROOT").map(|(_, v)| v.to_string_lossy().into_owned());
+        let root = root.unwrap_or_else(|| r"C:\Windows".into());
+        vars.push(("Path".into(), format!(r"{root}\system32;{root};{root}\System32\Wbem;{root}\System32\WindowsPowerShell\v1.0\").into()));
+    }
     for (k, v) in &cmd.env {
         vars.retain(|(ek, _)| upper(ek) != upper(k));
         vars.push((k.clone(), v.clone()));
@@ -383,14 +392,20 @@ pub(crate) fn spawn(cmd: &Command) -> Result<Child> {
     // logons; the process runs as the caller, in a fresh logon session.
     // seclogon is a demand-start service that stops when idle: several first calls at
     // once race its start, and the losers get ERROR_SERVICE_ALREADY_RUNNING. Retry those.
+    // With a test account: a real logon as that user, with its profile loaded.
+    const LOGON_WITH_PROFILE: u32 = 1;
+    let (user, password, logon_flags) = match &cmd.logon {
+        Some((u, p)) => (wide(u), wide(p), LOGON_WITH_PROFILE),
+        None => (wide("pwiso"), wide(""), LOGON_NETCREDENTIALS_ONLY),
+    };
     let mut attempt = 0;
     let ok = loop {
         let ok = unsafe {
             CreateProcessWithLogonW(
-                wide("pwiso").as_ptr(),
+                user.as_ptr(),
                 wide(".").as_ptr(),
-                wide("").as_ptr(),
-                LOGON_NETCREDENTIALS_ONLY,
+                password.as_ptr(),
+                logon_flags,
                 null(),
                 cmdline.as_mut_ptr(),
                 flags,
@@ -423,10 +438,6 @@ pub(crate) fn spawn(cmd: &Command) -> Result<Child> {
         return Err(abort(last_error("AssignProcessToJobObject")));
     }
     let links = create_links(process.0, &cmd.maps).map_err(abort)?;
-    if let Some(dir) = &cmd.temp_dir {
-        // Created here, not in Command::temp_dir, so a Command can be built before the folder exists.
-        std::fs::create_dir_all(dir).map_err(|e| abort(Error::io(format!("creating temp folder `{}`", dir.display()), e)))?;
-    }
     if unsafe { ResumeThread(thread.0) } == u32::MAX {
         return Err(abort(last_error("ResumeThread")));
     }
@@ -460,6 +471,36 @@ mod tests {
         let back = argv(&command_line(&c));
         assert_eq!(back[0], r"C:\Program Files\x.exe");
         assert_eq!(back[1..], args.map(OsString::from));
+    }
+
+    fn vars_of(c: &Command) -> Vec<String> {
+        String::from_utf16(&env_block(c)).unwrap().split('\0').filter(|s| !s.is_empty()).map(String::from).collect()
+    }
+
+    #[test]
+    fn clean_env_keeps_only_the_windows_basics() {
+        let mut c = Command::new("x");
+        c.clean_env(true).env("PWISO_MINE", "1").temp_dir(r"C:\pwiso-tmp");
+        let vars = vars_of(&c);
+        let keys: Vec<String> = vars.iter().map(|v| v.split('=').next().unwrap().to_uppercase()).collect();
+        for k in &keys {
+            assert!(crate::CLEAN_ENV_KEEP.contains(&k.as_str()) || k == "PATH" || k == "PWISO_MINE", "unexpected {k}");
+        }
+        assert!(keys.contains(&"SYSTEMROOT".into()) && keys.contains(&"PWISO_MINE".into()));
+        let path = vars.iter().find(|v| v.to_uppercase().starts_with("PATH=")).unwrap();
+        assert!(path.to_lowercase().contains(r"\system32;"), "{path}");
+        assert!(!path.to_lowercase().contains(r"\.cargo\"), "caller's Path must not leak: {path}");
+        assert!(vars.contains(&r"TEMP=C:\pwiso-tmp".to_string()) && vars.contains(&r"TMP=C:\pwiso-tmp".to_string()));
+        assert_eq!(keys.iter().filter(|k| *k == "PATH").count(), 1);
+    }
+
+    #[test]
+    fn clean_env_path_can_be_overridden() {
+        let mut c = Command::new("x");
+        c.clean_env(true).env("PATH", r"C:\tools");
+        let vars = vars_of(&c);
+        let paths: Vec<_> = vars.iter().filter(|v| v.to_uppercase().starts_with("PATH=")).collect();
+        assert_eq!(paths, [&r"PATH=C:\tools".to_string()]);
     }
 
     #[test]

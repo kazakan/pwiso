@@ -56,6 +56,7 @@ pwiso run [options] -- PROGRAM [ARGS]...
 | `--map-copy NAME=DIR` | Like `--map`, but to a fresh copy of the folder `DIR`, made for this run and removed afterwards. Every run starts from the same files, and `DIR` is never changed. Repeatable. |
 | `--keep-copies` | Keep the `--map-copy` folders afterwards, e.g. to look at what a failed test left; their paths are printed to stderr. |
 | `-e`, `--env KEY=VALUE` | Set an environment variable for PROGRAM. Repeatable. |
+| `--clean-env` | Start from a minimal environment instead of pwiso's: Windows' own variables (`SystemRoot`, `ComSpec`, `TEMP`, `USERPROFILE`, ...) and a `Path` of the Windows folders. `--env` and `--temp` still apply. The program then behaves the same whoever starts it. |
 | `-C`, `--cwd DIR` | Working directory for PROGRAM. Default: the current one. |
 | `--new-console` | Give a console PROGRAM its own console window instead of pwiso's stdin, stdout and stderr. |
 | `--temp DIR` | Point `TMP` and `TEMP` at `DIR` (created if missing), so copies don't share temporary files. |
@@ -76,6 +77,40 @@ Limits apply to PROGRAM and everything it starts, together:
 | `--no-crash-dialog` | A process in the tree that crashes ends at once, with the exception code as its exit code (e.g. `0xC0000005`), instead of showing the "has stopped working" dialog and waiting for someone to close it. |
 | `--protect-system` | No changing machine-wide settings that other programs see: system parameters (mouse, keyboard, fonts, wallpaper), display settings such as the resolution, new desktops, logging off or shutting down. The calls fail with access denied. |
 | `--private-atoms` | A global atom table of its own (`GlobalAddAtom`, DDE) instead of the desktop's. |
+
+### Test accounts
+
+Some state lives with the Windows user, not with the process: `HKEY_CURRENT_USER`,
+`AppData`, the Documents folder, per-user caches and settings. To give each running
+copy its own, pwiso can run it as a test account: an ordinary local user that
+pwiso creates once and then signs in on the fly, much like `su` in a terminal. The
+program's windows still open on your desktop, so your test tools see and drive them
+as usual.
+
+```
+pwiso accounts create 4        (once, as administrator: pwiso-1 .. pwiso-4)
+pwiso run --account any --grant C:\app -- C:\app\app.exe
+pwiso accounts list
+pwiso accounts delete          (as administrator: the users, their profiles, the passwords)
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--account NAME` | Run PROGRAM as the test account `NAME`, or with `any` the first free one. An account runs one program at a time. |
+| `--grant DIR` | With `--account`: give the account modify rights on `DIR` first, e.g. the program's folder. The `--map-copy` copies and the `--temp` folder are granted automatically. Repeatable. |
+
+`accounts create N [--prefix P]` creates (or refreshes) the users `P1` to `PN`,
+default prefix `pwiso-`. They are members of Users only, hidden from the sign-in
+screen, and have random 32-character passwords, stored encrypted (DPAPI) for the
+Windows user who ran `create`, in `%LOCALAPPDATA%\pwiso\accounts` (or
+`%PWISO_ACCOUNT_STORE%`). Only that user can run programs as them. Creating and
+deleting need an administrator; running as an account does not.
+
+What stays shared: named mutexes and events in `Global\`, TCP/UDP ports, files the
+accounts can all reach, and `HKEY_LOCAL_MACHINE`. An account can only read what the
+local Users group can, plus the folders granted to it; your own user folder is not
+among them. The first run of a new account sets up its profile, which takes a few
+seconds; after that, starting a program as an account costs a fraction of a second.
 
 `NAME` is a drive letter (`Q:`) or a device name (`COM8`, `LPT1`, or any other
 name a program opens as `\\.\NAME`). `TARGET` is one of:
@@ -115,8 +150,9 @@ let exit_code = child.wait()?;
 ```
 
 Dropping the `Child` (or `Child::kill`) ends the program and everything it started.
-`Command` also has `map_copy`, `keep_copies`, `temp_dir`, `memory_limit`, `cpu_rate`, `cpu_affinity`,
-`max_processes`, `block_clipboard`, `private_global_atoms`, `protect_system`, `isolate_windows` and `no_crash_dialog`; `Child` has
+`Command` also has `map_copy`, `keep_copies`, `clean_env` (which keeps the variables in `CLEAN_ENV_KEEP`), `temp_dir`, `memory_limit`, `cpu_rate`, `cpu_affinity`,
+`max_processes`, `block_clipboard`, `private_global_atoms`, `protect_system`, `isolate_windows`, `no_crash_dialog`,
+`account`, `any_account` and `grant` (test accounts are managed with the `pwiso::accounts` module); `Child` has
 `wait_timeout`, `wait_all` (the whole tree), `copies` (where the copies are) and `process_ids`, which lists every
 process in the tree, handy for finding the windows of a program that opens them
 from a child process.
@@ -163,6 +199,10 @@ them: Win32, the C runtime, .NET, Java, 32-bit and 64-bit programs alike.
 - **Input focus.** All copies share one desktop, so keyboard input goes to the
   window in front. Tools that drive several copies at once need to take turns
   for input; screenshots of each window work in parallel.
+- **Command line length.** The whole command line (PROGRAM and its arguments,
+  quoted) can be at most 1023 characters, against about 32000 for a program
+  started normally; longer ones fail to start with "The parameter is incorrect".
+  Pass long input through a file or a response file instead.
 - pwiso needs the Secondary Logon service (`seclogon`), which is enabled by default.
 
 ## License

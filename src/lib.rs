@@ -51,6 +51,7 @@
 #[cfg(not(windows))]
 compile_error!("pwiso works on Windows only. On Linux, bubblewrap (`bwrap --bind`) or `unshare -m` do the same job.");
 
+pub mod accounts;
 mod sys;
 
 use std::ffi::{OsStr, OsString};
@@ -202,7 +203,56 @@ pub struct Command {
     pub(crate) limits: Limits,
     copies: Vec<CopySpec>,
     keep_copies: bool,
+    pub(crate) clean_env: bool,
+    account: Option<AccountChoice>,
+    grants: Vec<PathBuf>,
+    /// Set by `spawn` for a run as a test account: its name and password, and the
+    /// environment Windows gives it.
+    pub(crate) logon: Option<(String, String)>,
+    pub(crate) base_env: Option<Vec<(OsString, OsString)>>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AccountChoice {
+    Any,
+    Named(String),
+}
+
+/// Variables [`Command::clean_env`] keeps from the caller: what Windows itself and
+/// most programs need to run, nothing about the caller's tools or settings. `Path`
+/// is set to the Windows folders.
+pub const CLEAN_ENV_KEEP: &[&str] = &[
+    "ALLUSERSPROFILE",
+    "APPDATA",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
+    "COMMONPROGRAMW6432",
+    "COMPUTERNAME",
+    "COMSPEC",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LOCALAPPDATA",
+    "NUMBER_OF_PROCESSORS",
+    "OS",
+    "PATHEXT",
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_IDENTIFIER",
+    "PROCESSOR_LEVEL",
+    "PROCESSOR_REVISION",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "PUBLIC",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "USERDOMAIN",
+    "USERNAME",
+    "USERPROFILE",
+    "WINDIR",
+];
 
 /// A folder to copy for each run (see [`Command::map_copy`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,6 +288,11 @@ impl Command {
             limits: Limits::default(),
             copies: vec![],
             keep_copies: false,
+            clean_env: false,
+            account: None,
+            grants: vec![],
+            logon: None,
+            base_env: None,
         }
     }
 
@@ -336,6 +391,40 @@ impl Command {
         self
     }
 
+    /// Run the program as the test account `name` (see [`accounts`]) instead of as the
+    /// caller: it gets that account's own `HKEY_CURRENT_USER`, `AppData` and user
+    /// folders, and its windows still open on the caller's desktop. The account must
+    /// be free; it is taken until the [`Child`] is dropped.
+    ///
+    /// The account can read what the local Users group can, the `--map-copy` copies and
+    /// the `temp_dir` folder; give it the program's own folder with [`Command::grant`].
+    pub fn account(&mut self, name: impl Into<String>) -> &mut Self {
+        self.account = Some(AccountChoice::Named(name.into()));
+        self
+    }
+
+    /// Like [`Command::account`], with the first test account that is free.
+    pub fn any_account(&mut self) -> &mut Self {
+        self.account = Some(AccountChoice::Any);
+        self
+    }
+
+    /// With [`Command::account`]: give the account modify rights on `dir` (and what
+    /// is in it) before the program starts. The right stays on the folder.
+    pub fn grant(&mut self, dir: impl Into<PathBuf>) -> &mut Self {
+        self.grants.push(dir.into());
+        self
+    }
+
+    /// Start from a minimal environment instead of the caller's: only the variables
+    /// in [`CLEAN_ENV_KEEP`] and a `Path` of the Windows folders, plus those set with
+    /// [`Command::env`] and [`Command::temp_dir`]. The program's behaviour then does
+    /// not depend on what the caller happened to have set.
+    pub fn clean_env(&mut self, yes: bool) -> &mut Self {
+        self.clean_env = yes;
+        self
+    }
+
     /// Give the program its own temporary folder: `TMP` and `TEMP` point at `dir`,
     /// which is created when the program starts if it does not exist.
     pub fn temp_dir(&mut self, dir: impl AsRef<Path>) -> &mut Self {
@@ -410,8 +499,26 @@ impl Command {
             copy_dir(&c.source, &dir).map_err(|e| Error::io(format!("copying `{}` to `{}`", c.source.display(), dir.display()), e))?;
             cmd.maps.push(Mapping::folder(&c.name, &dir)?);
         }
+        if let Some(dir) = &cmd.temp_dir {
+            // Created here, not in Command::temp_dir, so a Command can be built before the folder exists.
+            std::fs::create_dir_all(dir).map_err(|e| Error::io(format!("creating temp folder `{}`", dir.display()), e))?;
+        }
+        let mut lease = None;
+        if let Some(choice) = &self.account {
+            let (name, l) = match choice {
+                AccountChoice::Any => accounts::lease_any()?,
+                AccountChoice::Named(n) => (n.clone(), accounts::lease(n)?),
+            };
+            let password = accounts::load_password(&name)?;
+            for dir in copies.dirs.iter().chain(&cmd.temp_dir).chain(&self.grants) {
+                accounts::grant(&name, dir)?;
+            }
+            cmd.base_env = Some(accounts::environment(&name, &password)?);
+            cmd.logon = Some((name.clone(), password));
+            lease = Some((name, l));
+        }
         let inner = sys::spawn(&cmd)?;
-        Ok(Child { inner, copies })
+        Ok(Child { inner, copies, lease })
     }
 }
 
@@ -475,9 +582,15 @@ pub struct Child {
     // Declared first so it is dropped first: the program tree ends before its copies go.
     inner: sys::Child,
     copies: Copies,
+    lease: Option<(String, accounts::Lease)>,
 }
 
 impl Child {
+    /// The test account the program runs as, if any.
+    pub fn account(&self) -> Option<&str> {
+        self.lease.as_ref().map(|(n, _)| n.as_str())
+    }
+
     /// Process id of the program.
     pub fn id(&self) -> u32 {
         self.inner.pid
