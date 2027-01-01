@@ -31,6 +31,11 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --locked
+      # The runner is an administrator: create real test accounts, run as them, delete them.
+      - name: Test accounts (real Windows accounts)
+        run: cargo test --locked --test accounts end_to_end -- --nocapture
+        env:
+          PWISO_ACCOUNT_TESTS: "1"
       - name: Docs
         run: cargo doc --no-deps --locked
         env:

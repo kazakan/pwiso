@@ -78,6 +78,40 @@ Limits apply to PROGRAM and everything it starts, together:
 | `--protect-system` | No changing machine-wide settings that other programs see: system parameters (mouse, keyboard, fonts, wallpaper), display settings such as the resolution, new desktops, logging off or shutting down. The calls fail with access denied. |
 | `--private-atoms` | A global atom table of its own (`GlobalAddAtom`, DDE) instead of the desktop's. |
 
+### Test accounts
+
+Some state lives with the Windows user, not with the process: `HKEY_CURRENT_USER`,
+`AppData`, the Documents folder, per-user caches and settings. To give each running
+copy its own, pwiso can run it as a test account: an ordinary local user that
+pwiso creates once and then signs in on the fly, much like `su` in a terminal. The
+program's windows still open on your desktop, so your test tools see and drive them
+as usual.
+
+```
+pwiso accounts create 4        (once, as administrator: pwiso-1 .. pwiso-4)
+pwiso run --account any --grant C:\app -- C:\app\app.exe
+pwiso accounts list
+pwiso accounts delete          (as administrator: the users, their profiles, the passwords)
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--account NAME` | Run PROGRAM as the test account `NAME`, or with `any` the first free one. An account runs one program at a time. |
+| `--grant DIR` | With `--account`: give the account modify rights on `DIR` first, e.g. the program's folder. The `--map-copy` copies and the `--temp` folder are granted automatically. Repeatable. |
+
+`accounts create N [--prefix P]` creates (or refreshes) the users `P1` to `PN`,
+default prefix `pwiso-`. They are members of Users only, hidden from the sign-in
+screen, and have random 32-character passwords, stored encrypted (DPAPI) for the
+Windows user who ran `create`, in `%LOCALAPPDATA%\pwiso\accounts` (or
+`%PWISO_ACCOUNT_STORE%`). Only that user can run programs as them. Creating and
+deleting need an administrator; running as an account does not.
+
+What stays shared: named mutexes and events in `Global\`, TCP/UDP ports, files the
+accounts can all reach, and `HKEY_LOCAL_MACHINE`. An account can only read what the
+local Users group can, plus the folders granted to it; your own user folder is not
+among them. The first run of a new account sets up its profile, which takes a few
+seconds; after that, starting a program as an account costs a fraction of a second.
+
 `NAME` is a drive letter (`Q:`) or a device name (`COM8`, `LPT1`, or any other
 name a program opens as `\\.\NAME`). `TARGET` is one of:
 
@@ -117,7 +151,8 @@ let exit_code = child.wait()?;
 
 Dropping the `Child` (or `Child::kill`) ends the program and everything it started.
 `Command` also has `map_copy`, `keep_copies`, `clean_env` (which keeps the variables in `CLEAN_ENV_KEEP`), `temp_dir`, `memory_limit`, `cpu_rate`, `cpu_affinity`,
-`max_processes`, `block_clipboard`, `private_global_atoms`, `protect_system`, `isolate_windows` and `no_crash_dialog`; `Child` has
+`max_processes`, `block_clipboard`, `private_global_atoms`, `protect_system`, `isolate_windows`, `no_crash_dialog`,
+`account`, `any_account` and `grant` (test accounts are managed with the `pwiso::accounts` module); `Child` has
 `wait_timeout`, `wait_all` (the whole tree), `copies` (where the copies are) and `process_ids`, which lists every
 process in the tree, handy for finding the windows of a program that opens them
 from a child process.

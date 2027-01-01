@@ -15,6 +15,7 @@ const USAGE: &str = "\
 pwiso - run a Windows program with its own drive letters and device names
 
 usage: pwiso run [options] -- PROGRAM [ARGS]...
+       pwiso accounts create N [--prefix P] | list | delete [--prefix P]
 
 Inside PROGRAM and every process it starts, each mapped NAME resolves to its
 TARGET. Nothing else on the machine sees the change.
@@ -39,6 +40,10 @@ options:
                          exited, not just PROGRAM (for launchers that exit early).
       --timeout SECS     end PROGRAM and its processes after SECS seconds and exit
                          with 124.
+      --account NAME     run PROGRAM as the test account NAME (`any`: the first
+                         free one), with its own HKCU, AppData and user folders.
+      --grant DIR        with --account: give the account modify rights on DIR
+                         first (e.g. PROGRAM's folder). Repeatable.
 
 limits (for PROGRAM and everything it starts, together):
       --memory-limit SIZE  committed memory cap, e.g. 512M or 2G; allocations fail.
@@ -58,6 +63,13 @@ limits (for PROGRAM and everything it starts, together):
   -h, --help             show this help.
   -V, --version          show the version.
 
+test accounts (local users for --account; create and delete need an administrator):
+  accounts create N [--prefix P]  create or refresh P1..PN (default prefix pwiso-):
+                         random passwords kept encrypted for you, hidden from the
+                         sign-in screen, member of Users only.
+  accounts list          the test accounts and whether each is in use.
+  accounts delete [--prefix P]  delete them with their profiles and passwords.
+
 pwiso waits for PROGRAM and exits with its exit code (125 if pwiso itself
 fails). If pwiso ends or is killed, PROGRAM and everything it started end too.
 
@@ -72,8 +84,15 @@ struct Options {
     timeout: Option<Duration>,
 }
 
+enum Accounts {
+    Create { count: u32, prefix: String },
+    List,
+    Delete { prefix: Option<String> },
+}
+
 enum Parsed {
     Run(Box<Options>),
+    Accounts(Accounts),
     Help,
     Version,
 }
@@ -86,6 +105,7 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
         }
+        Ok(Parsed::Accounts(a)) => return accounts(a),
         Ok(Parsed::Version) => {
             println!("pwiso {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
@@ -134,6 +154,62 @@ fn main() -> ExitCode {
     }
 }
 
+fn accounts(a: Accounts) -> ExitCode {
+    let result = match a {
+        Accounts::Create { count, prefix } => pwiso::accounts::create(count, &prefix).map(|names| {
+            for n in names {
+                println!("{n}");
+            }
+        }),
+        Accounts::List => pwiso::accounts::list().map(|all| {
+            for a in all {
+                println!("{}{}", a.name(), if a.in_use() { "\tin use" } else { "" });
+            }
+        }),
+        Accounts::Delete { prefix } => pwiso::accounts::delete(prefix.as_deref()).map(|names| {
+            for n in names {
+                println!("deleted {n}");
+            }
+        }),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("pwiso: {e}");
+            ExitCode::from(PWISO_ERROR)
+        }
+    }
+}
+
+fn parse_accounts(mut it: impl Iterator<Item = OsString>) -> Result<Parsed, String> {
+    let mut words = vec![];
+    for a in it.by_ref() {
+        words.push(a.into_string().map_err(|a| format!("bad argument `{}`", a.to_string_lossy()))?);
+    }
+    let mut prefix = None;
+    let mut rest = vec![];
+    let mut w = words.into_iter();
+    while let Some(a) = w.next() {
+        match a.as_str() {
+            "--prefix" => prefix = Some(w.next().ok_or("--prefix needs a value")?),
+            "-h" | "--help" => return Ok(Parsed::Help),
+            _ => rest.push(a),
+        }
+    }
+    let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+    let a = match rest[..] {
+        ["create", n] => Accounts::Create {
+            count: n.parse().ok().filter(|c| (1..=64).contains(c)).ok_or_else(|| format!("accounts create `{n}`: expected 1-64"))?,
+            prefix: prefix.unwrap_or_else(|| pwiso::accounts::DEFAULT_PREFIX.into()),
+        },
+        ["list"] if prefix.is_none() => Accounts::List,
+        ["delete"] => Accounts::Delete { prefix },
+        [] => return Err("accounts: expected create N, list or delete".into()),
+        _ => return Err(format!("accounts: bad arguments `{}`", rest.join(" "))),
+    };
+    Ok(Parsed::Accounts(a))
+}
+
 /// `512M`, `2G`, `1048576` (bytes), `64K`.
 fn parse_size(v: &str) -> Result<usize, String> {
     let bad = || format!("--memory-limit `{v}`: expected a size like 512M or 2G");
@@ -173,6 +249,7 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
         Some("-h" | "--help" | "help") => return Ok(Parsed::Help),
         Some("-V" | "--version") => return Ok(Parsed::Version),
         Some("run") => {}
+        Some("accounts") => return parse_accounts(it),
         Some(other) => return Err(format!("unknown command `{other}`")),
     }
     let mut maps = vec![];
@@ -189,6 +266,8 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
     let (mut no_clipboard, mut private_atoms, mut protect_system, mut isolate_windows) = (false, false, false, false);
     let mut no_crash_dialog = false;
     let mut clean_env = false;
+    let mut account = None;
+    let mut grants = vec![];
     loop {
         let Some(a) = it.next() else { return Err("missing `-- PROGRAM`".into()) };
         let a = a.into_string().map_err(|a| format!("bad option `{}`", a.to_string_lossy()))?;
@@ -244,6 +323,8 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
             "--isolate-windows" => isolate_windows = true,
             "--no-crash-dialog" => no_crash_dialog = true,
             "--clean-env" => clean_env = true,
+            "--account" => account = Some(value("--account")?),
+            "--grant" => grants.push(value("--grant")?),
             "-h" | "--help" => return Ok(Parsed::Help),
             other => return Err(format!("unknown option `{other}`")),
         }
@@ -266,6 +347,19 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
     }
     if let Some(d) = temp {
         cmd.temp_dir(d);
+    }
+    match account.as_deref() {
+        Some("any") => {
+            cmd.any_account();
+        }
+        Some(n) => {
+            cmd.account(n);
+        }
+        None if !grants.is_empty() => return Err("--grant needs --account".into()),
+        None => {}
+    }
+    for g in grants {
+        cmd.grant(g);
     }
     if let Some(b) = memory {
         cmd.memory_limit(b);
@@ -344,9 +438,36 @@ mod tests {
     }
 
     #[test]
+    fn accounts_commands() {
+        let p = |a: &[&str]| parse(a.iter().map(OsString::from).collect());
+        assert!(
+            matches!(p(&["accounts", "create", "4"]), Ok(Parsed::Accounts(Accounts::Create { count: 4, ref prefix })) if prefix == "pwiso-")
+        );
+        assert!(
+            matches!(p(&["accounts", "create", "2", "--prefix", "t-"]), Ok(Parsed::Accounts(Accounts::Create { count: 2, ref prefix })) if prefix == "t-")
+        );
+        assert!(matches!(p(&["accounts", "list"]), Ok(Parsed::Accounts(Accounts::List))));
+        assert!(matches!(p(&["accounts", "delete"]), Ok(Parsed::Accounts(Accounts::Delete { prefix: None }))));
+        assert!(matches!(p(&["accounts", "--prefix", "t-", "delete"]), Ok(Parsed::Accounts(Accounts::Delete { prefix: Some(_) }))));
+        assert!(matches!(p(&["accounts", "--help"]), Ok(Parsed::Help)));
+        assert!(matches!(p(&["run", "--account", "any", "--grant", "C:\\x", "--", "a"]), Ok(Parsed::Run(_))));
+        assert!(matches!(p(&["run", "--account", "pwiso-1", "--", "a"]), Ok(Parsed::Run(_))));
+    }
+
+    #[test]
     fn rejects_bad_input() {
         for bad in [
             &["frobnicate"][..],
+            &["accounts"],
+            &["accounts", "create"],
+            &["accounts", "create", "0"],
+            &["accounts", "create", "65"],
+            &["accounts", "create", "x"],
+            &["accounts", "list", "--prefix", "a"],
+            &["accounts", "delete", "extra"],
+            &["accounts", "create", "2", "--prefix"],
+            &["run", "--grant", "C:\\x", "--", "a"],
+            &["run", "--account"],
             &["run", "app.exe"],
             &["run", "--"],
             &["run", "--map", "Q", "--", "a"],

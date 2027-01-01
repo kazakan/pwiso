@@ -224,7 +224,10 @@ pub(crate) fn command_line(cmd: &Command) -> Vec<u16> {
 /// of the (placeholder) netonly user.
 pub(crate) fn env_block(cmd: &Command) -> Vec<u16> {
     let upper = |k: &OsStr| k.to_string_lossy().to_uppercase();
-    let mut vars: Vec<_> = std::env::vars_os().collect();
+    let mut vars: Vec<_> = match &cmd.base_env {
+        Some(v) => v.clone(),
+        None => std::env::vars_os().collect(),
+    };
     if cmd.clean_env {
         vars.retain(|(k, _)| crate::CLEAN_ENV_KEEP.contains(&upper(k).as_str()));
         let root = vars.iter().find(|(k, _)| upper(k) == "SYSTEMROOT").map(|(_, v)| v.to_string_lossy().into_owned());
@@ -389,14 +392,20 @@ pub(crate) fn spawn(cmd: &Command) -> Result<Child> {
     // logons; the process runs as the caller, in a fresh logon session.
     // seclogon is a demand-start service that stops when idle: several first calls at
     // once race its start, and the losers get ERROR_SERVICE_ALREADY_RUNNING. Retry those.
+    // With a test account: a real logon as that user, with its profile loaded.
+    const LOGON_WITH_PROFILE: u32 = 1;
+    let (user, password, logon_flags) = match &cmd.logon {
+        Some((u, p)) => (wide(u), wide(p), LOGON_WITH_PROFILE),
+        None => (wide("pwiso"), wide(""), LOGON_NETCREDENTIALS_ONLY),
+    };
     let mut attempt = 0;
     let ok = loop {
         let ok = unsafe {
             CreateProcessWithLogonW(
-                wide("pwiso").as_ptr(),
+                user.as_ptr(),
                 wide(".").as_ptr(),
-                wide("").as_ptr(),
-                LOGON_NETCREDENTIALS_ONLY,
+                password.as_ptr(),
+                logon_flags,
                 null(),
                 cmdline.as_mut_ptr(),
                 flags,
@@ -429,10 +438,6 @@ pub(crate) fn spawn(cmd: &Command) -> Result<Child> {
         return Err(abort(last_error("AssignProcessToJobObject")));
     }
     let links = create_links(process.0, &cmd.maps).map_err(abort)?;
-    if let Some(dir) = &cmd.temp_dir {
-        // Created here, not in Command::temp_dir, so a Command can be built before the folder exists.
-        std::fs::create_dir_all(dir).map_err(|e| abort(Error::io(format!("creating temp folder `{}`", dir.display()), e)))?;
-    }
     if unsafe { ResumeThread(thread.0) } == u32::MAX {
         return Err(abort(last_error("ResumeThread")));
     }
