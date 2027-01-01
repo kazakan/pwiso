@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and shut down Windows.
 - `--isolate-windows` (`Command::isolate_windows`): the program tree cannot use
   windows of processes outside it; outside processes can still use its windows.
+- `--no-crash-dialog` (`Command::no_crash_dialog`): a crashing process ends at once
+  with the exception code instead of waiting on an error dialog.
 
 ### Fixed
 
