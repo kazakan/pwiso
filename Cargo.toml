@@ -1,6 +1,6 @@
 [package]
 name = "pwiso"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.82"
 description = "Run a Windows program with its own drive letters, COM ports and other resources kept apart from other processes, as ordinary windows on the same desktop."
