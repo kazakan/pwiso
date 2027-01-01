@@ -17,9 +17,9 @@ use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessWithLogonW, GetExitCodeProcess, OpenProcessToken, ResumeThread, SetThreadToken, TerminateProcess, WaitForSingleObject,
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, INFINITE, LOGON_NETCREDENTIALS_ONLY, PROCESS_INFORMATION,
-    STARTF_USESTDHANDLES, STARTUPINFOW,
+    CreateProcessWithLogonW, GetExitCodeProcess, OpenProcess, OpenProcessToken, ResumeThread, SetThreadToken, TerminateProcess,
+    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, INFINITE, LOGON_NETCREDENTIALS_ONLY,
+    PROCESS_INFORMATION, PROCESS_SYNCHRONIZE, STARTF_USESTDHANDLES, STARTUPINFOW,
 };
 
 struct Handle(HANDLE);
@@ -144,13 +144,23 @@ impl Child {
             let assigned = buf[0] as u32 as usize;
             let listed = (buf[0] >> 32) as usize;
             if ok != 0 && listed >= assigned {
-                return Ok(buf[1..1 + listed].iter().map(|&p| p as u32).collect());
+                // A process that has just exited can still be listed for a moment.
+                return Ok(buf[1..1 + listed].iter().map(|&p| p as u32).filter(|&p| self.is_running(p)).collect());
             }
             if ok == 0 && unsafe { GetLastError() } != windows_sys::Win32::Foundation::ERROR_MORE_DATA {
                 return Err(last_error("QueryInformationJobObject"));
             }
             capacity = assigned.max(capacity) * 2;
         }
+    }
+
+    fn is_running(&self, pid: u32) -> bool {
+        if pid == self.pid {
+            return unsafe { WaitForSingleObject(self.process.0, 0) } == WAIT_TIMEOUT;
+        }
+        let h = Handle(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) });
+        // Not openable: gone, or (rarely) not ours to open; listed by the job, so count it.
+        h.0.is_null() || unsafe { WaitForSingleObject(h.0, 0) } == WAIT_TIMEOUT
     }
 
     pub(crate) fn kill(&mut self) -> Result<()> {
