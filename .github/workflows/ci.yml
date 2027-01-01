@@ -38,6 +38,46 @@ jobs:
       - name: Package (what crates.io would get)
         run: cargo package --locked
 
+  coverage:
+    name: Coverage (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Make sure seclogon is running
+        shell: pwsh
+        run: |
+          Set-Service seclogon -StartupType Manual
+          Start-Service seclogon
+      # Unit and integration tests (these run the pwiso binary, which is measured too); the real-account
+      # end-to-end test runs too where the branch has one (the runner is an administrator).
+      - name: Measure
+        run: cargo llvm-cov --locked --all-targets --lcov --output-path lcov.info
+        env:
+          PWISO_ACCOUNT_TESTS: "1"
+      - name: Summary
+        shell: bash
+        run: |
+          cargo llvm-cov report --summary-only | tee coverage.txt
+          {
+            echo "### Line coverage"
+            echo ""
+            echo "| File | Regions | Functions | Lines |"
+            echo "| --- | --- | --- | --- |"
+            awk '/^[A-Za-z].*\.rs/ || /^TOTAL/ { printf "| %s | %s | %s | %s |\n", $1, $4, $7, $10 }' coverage.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: coverage
+          path: |
+            lcov.info
+            coverage.txt
+
   msrv:
     name: Build (Windows, MSRV)
     runs-on: windows-latest
