@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2027-01-01
+
 ### Added
 
 - `--temp DIR` (`Command::temp_dir`): a temporary folder of its own for the program.
@@ -58,6 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Library API: `pwiso::Command`, `pwiso::Mapping`, `pwiso::Child`.
 - Licensed under Apache-2.0.
 
-[Unreleased]: https://github.com/kazakan/pwiso/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/kazakan/pwiso/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/kazakan/pwiso/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/kazakan/pwiso/releases/tag/v0.1.0
 
