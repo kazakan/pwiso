@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   windows of processes outside it; outside processes can still use its windows.
 - `--no-crash-dialog` (`Command::no_crash_dialog`): a crashing process ends at once
   with the exception code instead of waiting on an error dialog.
+- `--clean-env` (`Command::clean_env`, `CLEAN_ENV_KEEP`): start the program from a
+  minimal environment instead of the caller's.
 
 ### Fixed
 

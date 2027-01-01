@@ -225,6 +225,12 @@ pub(crate) fn command_line(cmd: &Command) -> Vec<u16> {
 pub(crate) fn env_block(cmd: &Command) -> Vec<u16> {
     let upper = |k: &OsStr| k.to_string_lossy().to_uppercase();
     let mut vars: Vec<_> = std::env::vars_os().collect();
+    if cmd.clean_env {
+        vars.retain(|(k, _)| crate::CLEAN_ENV_KEEP.contains(&upper(k).as_str()));
+        let root = vars.iter().find(|(k, _)| upper(k) == "SYSTEMROOT").map(|(_, v)| v.to_string_lossy().into_owned());
+        let root = root.unwrap_or_else(|| r"C:\Windows".into());
+        vars.push(("Path".into(), format!(r"{root}\system32;{root};{root}\System32\Wbem;{root}\System32\WindowsPowerShell\v1.0\").into()));
+    }
     for (k, v) in &cmd.env {
         vars.retain(|(ek, _)| upper(ek) != upper(k));
         vars.push((k.clone(), v.clone()));
@@ -460,6 +466,36 @@ mod tests {
         let back = argv(&command_line(&c));
         assert_eq!(back[0], r"C:\Program Files\x.exe");
         assert_eq!(back[1..], args.map(OsString::from));
+    }
+
+    fn vars_of(c: &Command) -> Vec<String> {
+        String::from_utf16(&env_block(c)).unwrap().split('\0').filter(|s| !s.is_empty()).map(String::from).collect()
+    }
+
+    #[test]
+    fn clean_env_keeps_only_the_windows_basics() {
+        let mut c = Command::new("x");
+        c.clean_env(true).env("PWISO_MINE", "1").temp_dir(r"C:\pwiso-tmp");
+        let vars = vars_of(&c);
+        let keys: Vec<String> = vars.iter().map(|v| v.split('=').next().unwrap().to_uppercase()).collect();
+        for k in &keys {
+            assert!(crate::CLEAN_ENV_KEEP.contains(&k.as_str()) || k == "PATH" || k == "PWISO_MINE", "unexpected {k}");
+        }
+        assert!(keys.contains(&"SYSTEMROOT".into()) && keys.contains(&"PWISO_MINE".into()));
+        let path = vars.iter().find(|v| v.to_uppercase().starts_with("PATH=")).unwrap();
+        assert!(path.to_lowercase().contains(r"\system32;"), "{path}");
+        assert!(!path.to_lowercase().contains(r"\.cargo\"), "caller's Path must not leak: {path}");
+        assert!(vars.contains(&r"TEMP=C:\pwiso-tmp".to_string()) && vars.contains(&r"TMP=C:\pwiso-tmp".to_string()));
+        assert_eq!(keys.iter().filter(|k| *k == "PATH").count(), 1);
+    }
+
+    #[test]
+    fn clean_env_path_can_be_overridden() {
+        let mut c = Command::new("x");
+        c.clean_env(true).env("PATH", r"C:\tools");
+        let vars = vars_of(&c);
+        let paths: Vec<_> = vars.iter().filter(|v| v.to_uppercase().starts_with("PATH=")).collect();
+        assert_eq!(paths, [&r"PATH=C:\tools".to_string()]);
     }
 
     #[test]

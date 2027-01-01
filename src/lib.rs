@@ -202,7 +202,44 @@ pub struct Command {
     pub(crate) limits: Limits,
     copies: Vec<CopySpec>,
     keep_copies: bool,
+    pub(crate) clean_env: bool,
 }
+
+/// Variables [`Command::clean_env`] keeps from the caller: what Windows itself and
+/// most programs need to run, nothing about the caller's tools or settings. `Path`
+/// is set to the Windows folders.
+pub const CLEAN_ENV_KEEP: &[&str] = &[
+    "ALLUSERSPROFILE",
+    "APPDATA",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
+    "COMMONPROGRAMW6432",
+    "COMPUTERNAME",
+    "COMSPEC",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LOCALAPPDATA",
+    "NUMBER_OF_PROCESSORS",
+    "OS",
+    "PATHEXT",
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_IDENTIFIER",
+    "PROCESSOR_LEVEL",
+    "PROCESSOR_REVISION",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "PUBLIC",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "USERDOMAIN",
+    "USERNAME",
+    "USERPROFILE",
+    "WINDIR",
+];
 
 /// A folder to copy for each run (see [`Command::map_copy`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,6 +275,7 @@ impl Command {
             limits: Limits::default(),
             copies: vec![],
             keep_copies: false,
+            clean_env: false,
         }
     }
 
@@ -333,6 +371,15 @@ impl Command {
     /// runs with the `SEM_NOGPFAULTERRORBOX` error mode.
     pub fn no_crash_dialog(&mut self, yes: bool) -> &mut Self {
         self.limits.no_crash_dialog = yes;
+        self
+    }
+
+    /// Start from a minimal environment instead of the caller's: only the variables
+    /// in [`CLEAN_ENV_KEEP`] and a `Path` of the Windows folders, plus those set with
+    /// [`Command::env`] and [`Command::temp_dir`]. The program's behaviour then does
+    /// not depend on what the caller happened to have set.
+    pub fn clean_env(&mut self, yes: bool) -> &mut Self {
+        self.clean_env = yes;
         self
     }
 

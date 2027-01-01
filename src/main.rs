@@ -28,6 +28,9 @@ options:
                          for this run and removed afterwards. Repeatable.
       --keep-copies      keep the --map-copy folders afterwards (printed to stderr).
   -e, --env KEY=VALUE    set an environment variable for PROGRAM. Repeatable.
+      --clean-env        start from a minimal environment (Windows' own variables,
+                         Path = the Windows folders) instead of pwiso's; --env and
+                         --temp still apply.
   -C, --cwd DIR          working directory for PROGRAM (default: the current one).
       --new-console      give a console PROGRAM its own console window instead of
                          pwiso's stdin, stdout and stderr.
@@ -185,6 +188,7 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
     let (mut memory, mut cpu_rate, mut cpus, mut max_processes) = (None, None, None, None);
     let (mut no_clipboard, mut private_atoms, mut protect_system, mut isolate_windows) = (false, false, false, false);
     let mut no_crash_dialog = false;
+    let mut clean_env = false;
     loop {
         let Some(a) = it.next() else { return Err("missing `-- PROGRAM`".into()) };
         let a = a.into_string().map_err(|a| format!("bad option `{}`", a.to_string_lossy()))?;
@@ -239,6 +243,7 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
             "--protect-system" => protect_system = true,
             "--isolate-windows" => isolate_windows = true,
             "--no-crash-dialog" => no_crash_dialog = true,
+            "--clean-env" => clean_env = true,
             "-h" | "--help" => return Ok(Parsed::Help),
             other => return Err(format!("unknown option `{other}`")),
         }
@@ -278,7 +283,8 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
         .private_global_atoms(private_atoms)
         .protect_system(protect_system)
         .isolate_windows(isolate_windows)
-        .no_crash_dialog(no_crash_dialog);
+        .no_crash_dialog(no_crash_dialog)
+        .clean_env(clean_env);
     Ok(Parsed::Run(Box::new(Options { cmd, quiet, wait_tree, timeout })))
 }
 
@@ -315,6 +321,7 @@ mod tests {
         assert!(matches!(p(&["run", "--protect-system", "--", "a"]), Ok(Parsed::Run(_))));
         assert!(matches!(p(&["run", "--isolate-windows", "--", "a"]), Ok(Parsed::Run(_))));
         assert!(matches!(p(&["run", "--no-crash-dialog", "--", "a"]), Ok(Parsed::Run(_))));
+        assert!(matches!(p(&["run", "--clean-env", "--", "a"]), Ok(Parsed::Run(_))));
     }
 
     #[test]
