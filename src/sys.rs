@@ -1,6 +1,6 @@
 //! Windows side: new logon session, per-session DOS device links, job object.
 
-use crate::{Command, Console, Error, Mapping, Result};
+use crate::{Command, Console, Error, Limits, Mapping, Result};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
@@ -8,8 +8,13 @@ use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_OBJ
 use windows_sys::Win32::Security::{DuplicateToken, RevertToSelf, SecurityImpersonation, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY};
 use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
+    JobObjectBasicUIRestrictions, JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+    SetInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_UI_RESTRICTIONS,
+    JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
+    JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_AFFINITY, JOB_OBJECT_LIMIT_JOB_MEMORY,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_READCLIPBOARD,
+    JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessWithLogonW, GetExitCodeProcess, OpenProcessToken, ResumeThread, SetThreadToken, TerminateProcess, WaitForSingleObject,
@@ -113,6 +118,41 @@ impl Child {
         }
     }
 
+    /// Number of processes in the job that are still running.
+    pub(crate) fn active_processes(&self) -> Result<u32> {
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of_val(&info) as u32;
+        let ok = unsafe {
+            QueryInformationJobObject(self.job.0, JobObjectBasicAccountingInformation, &mut info as *mut _ as *mut _, size, null_mut())
+        };
+        if ok == 0 {
+            return Err(last_error("QueryInformationJobObject"));
+        }
+        Ok(info.ActiveProcesses)
+    }
+
+    /// Ids of the processes in the job that are still running: the program and
+    /// everything it started, however deep.
+    pub(crate) fn process_ids(&self) -> Result<Vec<u32>> {
+        let mut capacity = 64usize;
+        loop {
+            // JOBOBJECT_BASIC_PROCESS_ID_LIST: two u32 counts, then `capacity` ULONG_PTRs.
+            let mut buf = vec![0usize; 1 + capacity];
+            let size = (buf.len() * std::mem::size_of::<usize>()) as u32;
+            let ok =
+                unsafe { QueryInformationJobObject(self.job.0, JobObjectBasicProcessIdList, buf.as_mut_ptr() as *mut _, size, null_mut()) };
+            let assigned = buf[0] as u32 as usize;
+            let listed = (buf[0] >> 32) as usize;
+            if ok != 0 && listed >= assigned {
+                return Ok(buf[1..1 + listed].iter().map(|&p| p as u32).collect());
+            }
+            if ok == 0 && unsafe { GetLastError() } != windows_sys::Win32::Foundation::ERROR_MORE_DATA {
+                return Err(last_error("QueryInformationJobObject"));
+            }
+            capacity = assigned.max(capacity) * 2;
+        }
+    }
+
     pub(crate) fn kill(&mut self) -> Result<()> {
         if unsafe { TerminateJobObject(self.job.0, 1) } == 0 {
             return Err(last_error("TerminateJobObject"));
@@ -193,20 +233,54 @@ pub(crate) fn env_block(cmd: &Command) -> Vec<u16> {
     block
 }
 
-fn kill_on_close_job() -> Result<Handle> {
+fn set_info<T>(job: HANDLE, class: i32, info: &T) -> Result<()> {
+    if unsafe { SetInformationJobObject(job, class, info as *const T as *const _, std::mem::size_of::<T>() as u32) } == 0 {
+        return Err(last_error("SetInformationJobObject"));
+    }
+    Ok(())
+}
+
+/// A job that kills its processes when the last handle to it closes, with `limits`.
+fn make_job(limits: &Limits) -> Result<Handle> {
     let job = Handle(unsafe { CreateJobObjectW(null(), null()) });
     if job.0.is_null() {
         return Err(last_error("CreateJobObject"));
     }
     let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    let size = std::mem::size_of_val(&info) as u32;
-    if unsafe { SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, &info as *const _ as *const _, size) } == 0 {
-        return Err(last_error("SetInformationJobObject"));
+    let basic = &mut info.BasicLimitInformation;
+    basic.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if let Some(bytes) = limits.memory {
+        basic.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+        info.JobMemoryLimit = bytes;
+    }
+    let basic = &mut info.BasicLimitInformation;
+    if let Some(mask) = limits.affinity {
+        basic.LimitFlags |= JOB_OBJECT_LIMIT_AFFINITY;
+        basic.Affinity = mask;
+    }
+    if let Some(n) = limits.processes {
+        basic.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        basic.ActiveProcessLimit = n;
+    }
+    set_info(job.0, JobObjectExtendedLimitInformation, &info)?;
+    if let Some(percent) = limits.cpu_rate {
+        let mut cpu: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION = unsafe { std::mem::zeroed() };
+        cpu.ControlFlags = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
+        cpu.Anonymous.CpuRate = percent * 100; // in 1/100 of a percent
+        set_info(job.0, JobObjectCpuRateControlInformation, &cpu)?;
+    }
+    let mut ui = 0;
+    if limits.block_clipboard {
+        ui |= JOB_OBJECT_UILIMIT_READCLIPBOARD | JOB_OBJECT_UILIMIT_WRITECLIPBOARD;
+    }
+    if limits.private_atoms {
+        ui |= JOB_OBJECT_UILIMIT_GLOBALATOMS;
+    }
+    if ui != 0 {
+        set_info(job.0, JobObjectBasicUIRestrictions, &JOBOBJECT_BASIC_UI_RESTRICTIONS { UIRestrictionsClass: ui })?;
     }
     Ok(job)
 }
-
 /// Create the links in the DOS device directory of the logon session of `process`.
 /// `\??` resolves to the directory of the caller's effective token, so we
 /// impersonate `process` while opening it. The links are created directly rather
@@ -253,6 +327,7 @@ fn create_links(process: HANDLE, maps: &[Mapping]) -> Result<Vec<Handle>> {
     }
     Ok(links)
 }
+
 pub(crate) fn spawn(cmd: &Command) -> Result<Child> {
     let mut cmdline = command_line(cmd);
     let env = env_block(cmd);
@@ -280,20 +355,32 @@ pub(crate) fn spawn(cmd: &Command) -> Result<Child> {
 
     // netonly: the user name and password are only used for outbound network
     // logons; the process runs as the caller, in a fresh logon session.
-    let ok = unsafe {
-        CreateProcessWithLogonW(
-            wide("pwiso").as_ptr(),
-            wide(".").as_ptr(),
-            wide("").as_ptr(),
-            LOGON_NETCREDENTIALS_ONLY,
-            null(),
-            cmdline.as_mut_ptr(),
-            flags,
-            env.as_ptr() as *const _,
-            cwd.as_ptr(),
-            &si,
-            &mut pi,
-        )
+    // seclogon is a demand-start service that stops when idle: several first calls at
+    // once race its start, and the losers get ERROR_SERVICE_ALREADY_RUNNING. Retry those.
+    let mut attempt = 0;
+    let ok = loop {
+        let ok = unsafe {
+            CreateProcessWithLogonW(
+                wide("pwiso").as_ptr(),
+                wide(".").as_ptr(),
+                wide("").as_ptr(),
+                LOGON_NETCREDENTIALS_ONLY,
+                null(),
+                cmdline.as_mut_ptr(),
+                flags,
+                env.as_ptr() as *const _,
+                cwd.as_ptr(),
+                &si,
+                &mut pi,
+            )
+        };
+        const ERROR_SERVICE_ALREADY_RUNNING: u32 = 1056;
+        if ok == 0 && attempt < 20 && unsafe { GetLastError() } == ERROR_SERVICE_ALREADY_RUNNING {
+            attempt += 1;
+            std::thread::sleep(std::time::Duration::from_millis(50 * attempt));
+            continue;
+        }
+        break ok;
     };
     if ok == 0 {
         return Err(last_error(&format!("starting `{}`", cmd.program.to_string_lossy())));
@@ -305,11 +392,15 @@ pub(crate) fn spawn(cmd: &Command) -> Result<Child> {
         e
     };
 
-    let job = kill_on_close_job().map_err(abort)?;
+    let job = make_job(&cmd.limits).map_err(abort)?;
     if unsafe { AssignProcessToJobObject(job.0, process.0) } == 0 {
         return Err(abort(last_error("AssignProcessToJobObject")));
     }
     let links = create_links(process.0, &cmd.maps).map_err(abort)?;
+    if let Some(dir) = &cmd.temp_dir {
+        // Created here, not in Command::temp_dir, so a Command can be built before the folder exists.
+        std::fs::create_dir_all(dir).map_err(|e| abort(Error::io(format!("creating temp folder `{}`", dir.display()), e)))?;
+    }
     if unsafe { ResumeThread(thread.0) } == u32::MAX {
         return Err(abort(last_error("ResumeThread")));
     }

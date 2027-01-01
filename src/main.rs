@@ -3,10 +3,13 @@
 use pwiso::{Command, Console, Mapping};
 use std::ffi::OsString;
 use std::process::ExitCode;
+use std::time::Duration;
 
 /// Exit code for errors of pwiso itself (bad arguments, PROGRAM failed to start),
 /// as `env`, `timeout` and `nohup` use it.
 const PWISO_ERROR: u8 = 125;
+/// Exit code when --timeout ends PROGRAM, as `timeout` uses it.
+const TIMED_OUT: u8 = 124;
 
 const USAGE: &str = "\
 pwiso - run a Windows program with its own drive letters and device names
@@ -25,6 +28,20 @@ options:
   -C, --cwd DIR          working directory for PROGRAM (default: the current one).
       --new-console      give a console PROGRAM its own console window instead of
                          pwiso's stdin, stdout and stderr.
+      --temp DIR         point TMP and TEMP at DIR (created if missing).
+      --wait-tree        wait until PROGRAM and every process it started have
+                         exited, not just PROGRAM (for launchers that exit early).
+      --timeout SECS     end PROGRAM and its processes after SECS seconds and exit
+                         with 124.
+
+limits (for PROGRAM and everything it starts, together):
+      --memory-limit SIZE  committed memory cap, e.g. 512M or 2G; allocations fail.
+      --cpu-rate PERCENT   CPU time cap, 1-100 percent of the whole machine.
+      --cpus LIST          run only on these logical CPUs, e.g. 0,2-3.
+      --max-processes N    at most N processes at once; more fail to start.
+      --no-clipboard       no reading or writing the clipboard.
+      --private-atoms      own global atom table (GlobalAddAtom, DDE).
+
   -q, --quiet            don't print `pwiso: pid N` to stderr.
   -h, --help             show this help.
   -V, --version          show the version.
@@ -39,10 +56,12 @@ examples:
 struct Options {
     cmd: Command,
     quiet: bool,
+    wait_tree: bool,
+    timeout: Option<Duration>,
 }
 
 enum Parsed {
-    Run(Options),
+    Run(Box<Options>),
     Help,
     Version,
 }
@@ -74,12 +93,22 @@ fn main() -> ExitCode {
     if !opts.quiet {
         eprintln!("pwiso: pid {}", child.id());
     }
-    match child.wait() {
+    let waited = match (opts.wait_tree, opts.timeout) {
+        (true, t) => child.wait_all(t),
+        (false, Some(t)) => child.wait_timeout(t),
+        (false, None) => child.wait().map(Some),
+    };
+    match waited {
         // ExitCode only carries a u8; process::exit keeps the full 32-bit code
         // (e.g. 0xC0000005 for a crash). Dropping `child` first ends what PROGRAM left running.
-        Ok(code) => {
+        Ok(Some(code)) => {
             drop(child);
             std::process::exit(code as i32)
+        }
+        Ok(None) => {
+            eprintln!("pwiso: timed out after {}s; ending PROGRAM", opts.timeout.unwrap_or_default().as_secs_f64());
+            drop(child);
+            ExitCode::from(TIMED_OUT)
         }
         Err(e) => {
             eprintln!("pwiso: {e}");
@@ -88,6 +117,37 @@ fn main() -> ExitCode {
     }
 }
 
+/// `512M`, `2G`, `1048576` (bytes), `64K`.
+fn parse_size(v: &str) -> Result<usize, String> {
+    let bad = || format!("--memory-limit `{v}`: expected a size like 512M or 2G");
+    let t = v.trim().to_ascii_uppercase();
+    let t = t.strip_suffix('B').unwrap_or(&t);
+    let (num, mult) = match t.chars().last() {
+        Some('K') => (&t[..t.len() - 1], 1usize << 10),
+        Some('M') => (&t[..t.len() - 1], 1 << 20),
+        Some('G') => (&t[..t.len() - 1], 1 << 30),
+        _ => (t, 1),
+    };
+    let n: usize = num.trim().parse().map_err(|_| bad())?;
+    n.checked_mul(mult).filter(|&b| b > 0).ok_or_else(bad)
+}
+
+/// `0,2-3` -> bits 0, 2 and 3.
+fn parse_cpus(v: &str) -> Result<usize, String> {
+    let bad = || format!("--cpus `{v}`: expected CPU numbers like 0,2-3 (0 to {})", usize::BITS - 1);
+    let mut mask = 0usize;
+    for part in v.split(',') {
+        let (a, b) = part.split_once('-').unwrap_or((part, part));
+        let (a, b): (u32, u32) = (a.trim().parse().map_err(|_| bad())?, b.trim().parse().map_err(|_| bad())?);
+        if a > b || b >= usize::BITS {
+            return Err(bad());
+        }
+        for cpu in a..=b {
+            mask |= 1 << cpu;
+        }
+    }
+    Ok(mask)
+}
 fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
     let mut it = args.into_iter();
     let first = it.next();
@@ -103,6 +163,11 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
     let mut cwd = None;
     let mut console = Console::Inherit;
     let mut quiet = false;
+    let mut wait_tree = false;
+    let mut timeout = None;
+    let mut temp = None;
+    let (mut memory, mut cpu_rate, mut cpus, mut max_processes) = (None, None, None, None);
+    let (mut no_clipboard, mut private_atoms) = (false, false);
     loop {
         let Some(a) = it.next() else { return Err("missing `-- PROGRAM`".into()) };
         let a = a.into_string().map_err(|a| format!("bad option `{}`", a.to_string_lossy()))?;
@@ -122,6 +187,29 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
             "-C" | "--cwd" => cwd = Some(value("--cwd")?),
             "--new-console" => console = Console::New,
             "-q" | "--quiet" => quiet = true,
+            "--wait-tree" => wait_tree = true,
+            "--timeout" => {
+                let v = value("--timeout")?;
+                let secs: f64 = v
+                    .parse()
+                    .ok()
+                    .filter(|s: &f64| s.is_finite() && *s > 0.0)
+                    .ok_or_else(|| format!("--timeout `{v}`: expected seconds"))?;
+                timeout = Some(Duration::from_secs_f64(secs));
+            }
+            "--temp" => temp = Some(value("--temp")?),
+            "--memory-limit" => memory = Some(parse_size(&value("--memory-limit")?)?),
+            "--cpu-rate" => {
+                let v = value("--cpu-rate")?;
+                cpu_rate = Some(v.trim_end_matches('%').parse::<u32>().map_err(|_| format!("--cpu-rate `{v}`: expected 1-100"))?);
+            }
+            "--cpus" => cpus = Some(parse_cpus(&value("--cpus")?)?),
+            "--max-processes" => {
+                let v = value("--max-processes")?;
+                max_processes = Some(v.parse::<u32>().map_err(|_| format!("--max-processes `{v}`: expected a number"))?);
+            }
+            "--no-clipboard" => no_clipboard = true,
+            "--private-atoms" => private_atoms = true,
             "-h" | "--help" => return Ok(Parsed::Help),
             other => return Err(format!("unknown option `{other}`")),
         }
@@ -138,7 +226,23 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
     if let Some(d) = cwd {
         cmd.current_dir(d);
     }
-    Ok(Parsed::Run(Options { cmd, quiet }))
+    if let Some(d) = temp {
+        cmd.temp_dir(d);
+    }
+    if let Some(b) = memory {
+        cmd.memory_limit(b);
+    }
+    if let Some(p) = cpu_rate {
+        cmd.cpu_rate(p).map_err(|e| format!("--cpu-rate: {e}"))?;
+    }
+    if let Some(m) = cpus {
+        cmd.cpu_affinity(m).map_err(|e| format!("--cpus: {e}"))?;
+    }
+    if let Some(n) = max_processes {
+        cmd.max_processes(n).map_err(|e| format!("--max-processes: {e}"))?;
+    }
+    cmd.block_clipboard(no_clipboard).private_global_atoms(private_atoms);
+    Ok(Parsed::Run(Box::new(Options { cmd, quiet, wait_tree, timeout })))
 }
 
 #[cfg(test)]
@@ -162,6 +266,17 @@ mod tests {
     }
 
     #[test]
+    fn sizes_and_cpu_lists() {
+        assert_eq!(parse_size("512M"), Ok(512 << 20));
+        assert_eq!(parse_size("2gb"), Ok(2 << 30));
+        assert_eq!(parse_size("4096"), Ok(4096));
+        assert!(parse_size("0").is_err() && parse_size("M").is_err());
+        assert_eq!(parse_cpus("0"), Ok(1));
+        assert_eq!(parse_cpus("0,2-3"), Ok(0b1101));
+        assert!(parse_cpus("64").is_err() && parse_cpus("").is_err());
+    }
+
+    #[test]
     fn help_and_version() {
         assert!(matches!(p(&[]), Ok(Parsed::Help)));
         assert!(matches!(p(&["--help"]), Ok(Parsed::Help)));
@@ -179,6 +294,12 @@ mod tests {
             &["run", "--map"],
             &["run", "--env", "=x", "--", "a"],
             &["run", "--bogus", "--", "a"],
+            &["run", "--timeout", "0", "--", "a"],
+            &["run", "--cpu-rate", "0", "--", "a"],
+            &["run", "--cpu-rate", "101", "--", "a"],
+            &["run", "--cpus", "3-1", "--", "a"],
+            &["run", "--memory-limit", "lots", "--", "a"],
+            &["run", "--max-processes", "0", "--", "a"],
         ] {
             assert!(p(bad).is_err(), "{bad:?}");
         }

@@ -198,11 +198,33 @@ pub struct Command {
     env: Vec<(OsString, OsString)>,
     cwd: Option<PathBuf>,
     console: Console,
+    pub(crate) temp_dir: Option<PathBuf>,
+    pub(crate) limits: Limits,
+}
+
+/// Limits for the program and everything it starts, enforced by its job object.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Limits {
+    pub(crate) memory: Option<usize>,
+    pub(crate) cpu_rate: Option<u32>,
+    pub(crate) affinity: Option<usize>,
+    pub(crate) processes: Option<u32>,
+    pub(crate) block_clipboard: bool,
+    pub(crate) private_atoms: bool,
 }
 
 impl Command {
     pub fn new(program: impl AsRef<OsStr>) -> Self {
-        Command { program: program.as_ref().to_owned(), args: vec![], maps: vec![], env: vec![], cwd: None, console: Console::Inherit }
+        Command {
+            program: program.as_ref().to_owned(),
+            args: vec![],
+            maps: vec![],
+            env: vec![],
+            cwd: None,
+            console: Console::Inherit,
+            temp_dir: None,
+            limits: Limits::default(),
+        }
     }
 
     pub fn arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
@@ -243,6 +265,65 @@ impl Command {
         self
     }
 
+    /// Give the program its own temporary folder: `TMP` and `TEMP` point at `dir`,
+    /// which is created when the program starts if it does not exist.
+    pub fn temp_dir(&mut self, dir: impl AsRef<Path>) -> &mut Self {
+        let dir = dir.as_ref().to_owned();
+        self.env("TMP", &dir).env("TEMP", &dir);
+        self.temp_dir = Some(dir);
+        self
+    }
+
+    /// Cap the memory committed by the program and everything it starts, together.
+    /// Allocations beyond it fail.
+    pub fn memory_limit(&mut self, bytes: usize) -> &mut Self {
+        self.limits.memory = Some(bytes);
+        self
+    }
+
+    /// Cap the CPU time of the program and everything it starts at `percent` (1 to 100)
+    /// of the whole machine.
+    pub fn cpu_rate(&mut self, percent: u32) -> Result<&mut Self> {
+        if !(1..=100).contains(&percent) {
+            return Err(Error::msg(format!("CPU rate {percent}% is not between 1 and 100")));
+        }
+        self.limits.cpu_rate = Some(percent);
+        Ok(self)
+    }
+
+    /// Run only on the logical processors whose bits are set in `mask` (bit 0 = CPU 0).
+    pub fn cpu_affinity(&mut self, mask: usize) -> Result<&mut Self> {
+        if mask == 0 {
+            return Err(Error::msg("CPU affinity mask is empty"));
+        }
+        self.limits.affinity = Some(mask);
+        Ok(self)
+    }
+
+    /// At most `n` processes may run at once in the program's tree (the program included);
+    /// starting one more fails.
+    pub fn max_processes(&mut self, n: u32) -> Result<&mut Self> {
+        if n == 0 {
+            return Err(Error::msg("max processes must be at least 1"));
+        }
+        self.limits.processes = Some(n);
+        Ok(self)
+    }
+
+    /// Keep the program away from the clipboard: it can neither read what others
+    /// copied nor replace it.
+    pub fn block_clipboard(&mut self, yes: bool) -> &mut Self {
+        self.limits.block_clipboard = yes;
+        self
+    }
+
+    /// Give the program its own global atom table (`GlobalAddAtom`, used by DDE and
+    /// some single-instance checks) instead of the desktop's.
+    pub fn private_global_atoms(&mut self, yes: bool) -> &mut Self {
+        self.limits.private_atoms = yes;
+        self
+    }
+
     /// The mappings, in the order they are defined.
     pub fn mappings(&self) -> &[Mapping] {
         &self.maps
@@ -273,6 +354,36 @@ impl Child {
     /// started are left alone until the `Child` is dropped.
     pub fn wait(&mut self) -> Result<u32> {
         self.inner.wait(None).map(|c| c.expect("infinite wait returned"))
+    }
+
+    /// Wait up to `timeout` for the program to exit. `None` if it is still running.
+    pub fn wait_timeout(&mut self, timeout: std::time::Duration) -> Result<Option<u32>> {
+        let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
+        self.inner.wait(Some(ms))
+    }
+
+    /// Wait until the program and every process it started have exited, and return
+    /// the program's exit code. Use this for programs that start the real work in a
+    /// child and exit (launchers, installers, `cmd /c start`). With `timeout`,
+    /// `None` means something was still running when it passed.
+    pub fn wait_all(&mut self, timeout: Option<std::time::Duration>) -> Result<Option<u32>> {
+        let deadline = timeout.map(|t| std::time::Instant::now() + t);
+        loop {
+            if self.inner.active_processes()? == 0 {
+                return self.inner.wait(None);
+            }
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Ok(None);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+
+    /// Ids of the processes still running in the program's tree: the program and
+    /// everything it started, however deep, even if a process in between has exited.
+    /// Useful to find the windows of a program that opens them from a child process.
+    pub fn process_ids(&self) -> Result<Vec<u32>> {
+        self.inner.process_ids()
     }
 
     /// The exit code if the program has exited, without waiting.
