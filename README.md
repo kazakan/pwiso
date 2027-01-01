@@ -72,6 +72,8 @@ Limits apply to PROGRAM and everything it starts, together:
 | `--cpus LIST` | Run only on these logical CPUs, e.g. `0,2-3`. |
 | `--max-processes N` | At most `N` processes at once; starting more fails. |
 | `--no-clipboard` | No reading or writing the clipboard, so a copy can't see or overwrite what another copied. |
+| `--isolate-windows` | The program can't use windows of processes outside its tree: no reading their text, sending them messages, moving, hiding or closing them (it can still find them). Processes outside, such as a test runner, can still see, capture and drive the program's windows. |
+| `--no-crash-dialog` | A process in the tree that crashes ends at once, with the exception code as its exit code (e.g. `0xC0000005`), instead of showing the "has stopped working" dialog and waiting for someone to close it. |
 | `--protect-system` | No changing machine-wide settings that other programs see: system parameters (mouse, keyboard, fonts, wallpaper), display settings such as the resolution, new desktops, logging off or shutting down. The calls fail with access denied. |
 | `--private-atoms` | A global atom table of its own (`GlobalAddAtom`, DDE) instead of the desktop's. |
 
@@ -114,7 +116,7 @@ let exit_code = child.wait()?;
 
 Dropping the `Child` (or `Child::kill`) ends the program and everything it started.
 `Command` also has `map_copy`, `keep_copies`, `temp_dir`, `memory_limit`, `cpu_rate`, `cpu_affinity`,
-`max_processes`, `block_clipboard`, `private_global_atoms` and `protect_system`; `Child` has
+`max_processes`, `block_clipboard`, `private_global_atoms`, `protect_system`, `isolate_windows` and `no_crash_dialog`; `Child` has
 `wait_timeout`, `wait_all` (the whole tree), `copies` (where the copies are) and `process_ids`, which lists every
 process in the tree, handy for finding the windows of a program that opens them
 from a child process.

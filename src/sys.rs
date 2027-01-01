@@ -12,10 +12,10 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectBasicUIRestrictions, JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation, QueryInformationJobObject,
     SetInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_UI_RESTRICTIONS,
     JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
-    JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_AFFINITY, JOB_OBJECT_LIMIT_JOB_MEMORY,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
-    JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS,
-    JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+    JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_AFFINITY,
+    JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_GLOBALATOMS,
+    JOB_OBJECT_UILIMIT_HANDLES, JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessWithLogonW, GetExitCodeProcess, OpenProcess, OpenProcessToken, ResumeThread, SetThreadToken, TerminateProcess,
@@ -269,6 +269,10 @@ fn make_job(limits: &Limits) -> Result<Handle> {
         basic.LimitFlags |= JOB_OBJECT_LIMIT_AFFINITY;
         basic.Affinity = mask;
     }
+    if limits.no_crash_dialog {
+        // Every process in the job gets SEM_NOGPFAULTERRORBOX.
+        basic.LimitFlags |= JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+    }
     if let Some(n) = limits.processes {
         basic.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
         basic.ActiveProcessLimit = n;
@@ -286,6 +290,11 @@ fn make_job(limits: &Limits) -> Result<Handle> {
     }
     if limits.private_atoms {
         ui |= JOB_OBJECT_UILIMIT_GLOBALATOMS;
+    }
+    if limits.isolate_windows {
+        // USER handles (windows, hooks, menus) of processes outside the job are off limits
+        // to the job. The other direction is not restricted.
+        ui |= JOB_OBJECT_UILIMIT_HANDLES;
     }
     if limits.protect_system {
         ui |= JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
