@@ -15,6 +15,13 @@ Both copies open `Q:\...` and `COM8`. The first one really works in `D:\runs\1`
 and talks to `COM12`; the second in `D:\runs\2` and to `COM13`. Nothing else on
 the machine sees `Q:` or the changed `COM8`.
 
+Beyond drive letters and ports, pwiso can keep other resources a program uses
+apart from other processes: a fresh copy of its working folder for each run, its
+own temporary folder and environment, limits on memory, CPU and processes, no
+clipboard, no changing machine-wide settings, no touching other programs'
+windows, and, with test accounts, its own registry (`HKEY_CURRENT_USER`) and user
+folders.
+
 ## Why
 
 Some programs can't be told where to work: the drive letter and the serial port
@@ -25,7 +32,24 @@ can see them, take screenshots and send input.
 
 pwiso changes only what those names mean, for one program and the processes it
 starts. The program still runs as you, on your desktop, with your rights. No
-administrator rights, drivers or code injection are needed.
+administrator rights, drivers or code injection are needed. (Only creating and
+deleting test accounts needs an administrator, once.)
+
+What pwiso can keep apart, and how:
+
+| Resource | Option |
+| --- | --- |
+| Drive letters, COM/LPT ports, device names | `--map`, `--map-copy` |
+| Working folder contents between runs | `--map-copy` |
+| Temporary folder | `--temp` |
+| Environment variables | `--env`, `--clean-env` |
+| Memory, CPU time, CPUs, number of processes | `--memory-limit`, `--cpu-rate`, `--cpus`, `--max-processes` |
+| Clipboard, global atoms | `--no-clipboard`, `--private-atoms` |
+| Other programs' windows | `--isolate-windows` |
+| Machine-wide settings, logoff and shutdown | `--protect-system` |
+| Crash dialogs that block the run | `--no-crash-dialog` |
+| Left-over processes, hung runs | the job object (always), `--wait-tree`, `--timeout` |
+| `HKEY_CURRENT_USER`, `AppData`, user folders | `--account` (test accounts) |
 
 Typical uses:
 
@@ -72,7 +96,7 @@ Limits apply to PROGRAM and everything it starts, together:
 | `--cpu-rate PERCENT` | Cap on CPU time, 1 to 100 percent of the whole machine. |
 | `--cpus LIST` | Run only on these logical CPUs, e.g. `0,2-3`. |
 | `--max-processes N` | At most `N` processes at once; starting more fails. |
-| `--no-clipboard` | No reading or writing the clipboard, so a copy can't see or overwrite what another copied. |
+| `--no-clipboard` | No reading or writing the clipboard, so a copy can't see what another copied or put its own data there. Windows still lets it empty the clipboard. |
 | `--isolate-windows` | The program can't use windows of processes outside its tree: no reading their text, sending them messages, moving, hiding or closing them (it can still find them). Processes outside, such as a test runner, can still see, capture and drive the program's windows. |
 | `--no-crash-dialog` | A process in the tree that crashes ends at once, with the exception code as its exit code (e.g. `0xC0000005`), instead of showing the "has stopped working" dialog and waiting for someone to close it. |
 | `--protect-system` | No changing machine-wide settings that other programs see: system parameters (mouse, keyboard, fonts, wallpaper), display settings such as the resolution, new desktops, logging off or shutting down. The calls fail with access denied. |
@@ -170,12 +194,15 @@ pwiso:
 
 1. starts PROGRAM suspended in a new logon session of the current user
    (`CreateProcessWithLogonW` with `LOGON_NETCREDENTIALS_ONLY`, as `runas /netonly`
-   does), so it gets a DOS device directory of its own;
+   does), so it gets a DOS device directory of its own; with `--account`, a real
+   logon of the test account with its profile loaded instead;
 2. creates the mappings as symbolic links in that directory (it opens the
    directory while impersonating the new process); targets are looked up in
    `\GLOBAL??`, so mappings never chain into each other;
 3. puts the process in a job object that kills it, and what it starts, when pwiso
-   goes away, and that carries the memory, CPU, process and clipboard limits;
+   goes away, and that carries the limits: memory, CPU, processes, and the UI
+   restrictions behind `--no-clipboard`, `--private-atoms`, `--isolate-windows`
+   and `--protect-system`;
 4. resumes it.
 
 Child processes inherit the logon session and therefore the mappings. Because the
@@ -185,14 +212,16 @@ them: Win32, the C runtime, .NET, Java, 32-bit and 64-bit programs alike.
 ## Limits
 
 - **Network logons.** Outbound network logons from the program (SMB shares, NTLM
-  proxies) use placeholder credentials and fail. Drives mapped with `net use` in
+  proxies) use placeholder credentials and fail (with `--account`, the test
+  account's own credentials). Drives mapped with `net use` in
   your session are not visible inside; map the share to a letter with `--map`
   only if it is reachable without credentials.
-- **Only names in `\??`.** TCP and UDP ports, named mutexes, shared memory, the
-  registry and `%APPDATA%` are shared with every other process, as usual. A
+- **Not isolated.** TCP and UDP ports, named mutexes and events, shared memory
+  and `HKEY_LOCAL_MACHINE` are shared with every other process, as usual. A
   program that allows only one running copy (through a named mutex) still does.
-  `--temp` covers programs that use the temporary folder; `--env` can point other
-  variables elsewhere, for programs that read them.
+  The registry under `HKEY_CURRENT_USER` and `%APPDATA%` are shared too, unless
+  the program runs as a test account (`--account`). `--temp` covers programs that
+  use the temporary folder; `--env` can point other variables elsewhere.
 - **Port lists.** A program that lists serial ports (registry
   `HARDWARE\DEVICEMAP\SERIALCOMM`, SetupAPI) still sees the real list, without
   mapped names that don't exist globally.

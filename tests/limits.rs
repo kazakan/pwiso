@@ -114,21 +114,67 @@ fn cpus_sets_the_affinity() {
     assert_eq!(stdout(&o).trim(), "1", "{o:?}");
 }
 
-#[test]
-fn cpu_rate_is_accepted() {
-    // Measuring the cap would make the test slow and flaky; check it is applied without error.
-    let o = run(&["run", "-q", "--cpu-rate", "20", "--", "cmd", "/c", "exit 0"]);
-    assert_eq!(o.status.code(), Some(0), "{o:?}");
+/// CPU time (ms) a PowerShell busy loop gets in `ms` milliseconds of wall time, as
+/// "cpu=N wall=M".
+fn busy_loop(extra: &[&str], ms: u32) -> (f64, f64) {
+    let script = format!(
+        "$p = [Diagnostics.Process]::GetCurrentProcess(); $c0 = $p.TotalProcessorTime.TotalMilliseconds; \
+         $sw = [Diagnostics.Stopwatch]::StartNew(); while ($sw.ElapsedMilliseconds -lt {ms}) {{ }}; $p.Refresh(); \
+         'cpu=' + ($p.TotalProcessorTime.TotalMilliseconds - $c0) + ' wall=' + $sw.ElapsedMilliseconds"
+    );
+    let o = run(&[&["run", "-q"][..], extra, &["--"], &ps(&script)].concat());
+    let out = stdout(&o);
+    let num = |key: &str| -> f64 {
+        let v = out.split_whitespace().find_map(|w| w.strip_prefix(key)).unwrap_or_else(|| panic!("{o:?}"));
+        v.replace(',', ".").parse().unwrap()
+    };
+    (num("cpu="), num("wall="))
 }
 
 #[test]
-fn no_clipboard_blocks_the_clipboard() {
-    let script = "Add-Type -AssemblyName System.Windows.Forms; \
-        try { [Windows.Forms.Clipboard]::SetText('pwiso-test'); 'set' } catch { 'blocked' }";
-    let o = run(&["run", "-q", "--no-clipboard", "--", "powershell", "-NoProfile", "-STA", "-Command", script]);
+fn cpu_rate_caps_the_cpu_time() {
+    let cpus = std::thread::available_parallelism().unwrap().get() as f64;
+    // 1% of the whole machine is 0.01 * cpus of one CPU. Only measurable while that is
+    // well below what one busy thread takes on its own.
+    if cpus > 30.0 {
+        eprintln!("skipped: {cpus} CPUs, a 1% cap is not distinguishable from one busy thread");
+        return;
+    }
+    let (free_cpu, free_wall) = busy_loop(&[], 2000);
+    let (capped_cpu, capped_wall) = busy_loop(&["--cpu-rate", "1"], 2000);
+    eprintln!("free: {free_cpu} ms CPU in {free_wall} ms; capped at 1%: {capped_cpu} ms CPU in {capped_wall} ms");
+    assert!(free_cpu > 0.7 * free_wall, "an uncapped busy loop should use most of one CPU");
+    let cap = 0.01 * cpus * capped_wall;
+    assert!(capped_cpu < (cap * 3.0).max(0.35 * capped_wall), "capped loop got {capped_cpu} ms CPU; cap is about {cap} ms");
+}
+
+/// Reading and writing in one test: the clipboard is one for the whole desktop, and a
+/// blocked write still empties it (see README), so the steps must not interleave.
+#[test]
+fn no_clipboard_blocks_reading_and_writing() {
+    let get = [
+        "powershell",
+        "-NoProfile",
+        "-STA",
+        "-Command",
+        "Add-Type -AssemblyName System.Windows.Forms; 'got=' + [Windows.Forms.Clipboard]::GetText()",
+    ];
+    let read = |extra: &[&str]| stdout(&run(&[&["run", "-q"][..], extra, &["--"], &get].concat())).trim().to_string();
+    // Put a marker on the clipboard from outside (this replaces what is on it).
+    let marker = common::unique("clip");
+    let set =
+        Command::new("powershell").args(["-NoProfile", "-STA", "-Command", &format!("Set-Clipboard -Value '{marker}'")]).output().unwrap();
+    assert!(set.status.success(), "{set:?}");
+
+    assert_eq!(read(&["--no-clipboard"]), "got=", "reading is blocked");
+    assert_eq!(read(&[]), format!("got={marker}"), "and possible without the flag");
+
+    let write =
+        "Add-Type -AssemblyName System.Windows.Forms; try { [Windows.Forms.Clipboard]::SetText('pwiso-test'); 'set' } catch { 'blocked' }";
+    let o = run(&["run", "-q", "--no-clipboard", "--", "powershell", "-NoProfile", "-STA", "-Command", write]);
     assert_eq!(stdout(&o).trim(), "blocked", "{o:?}");
+    assert_ne!(read(&[]), "got=pwiso-test", "the blocked write must not reach the clipboard");
 }
-
 #[test]
 fn private_atoms_hide_the_desktops_atoms() {
     // Every desktop has the atoms of the standard clipboard formats and window classes;

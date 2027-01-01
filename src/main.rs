@@ -50,7 +50,8 @@ limits (for PROGRAM and everything it starts, together):
       --cpu-rate PERCENT   CPU time cap, 1-100 percent of the whole machine.
       --cpus LIST          run only on these logical CPUs, e.g. 0,2-3.
       --max-processes N    at most N processes at once; more fail to start.
-      --no-clipboard       no reading or writing the clipboard.
+      --no-clipboard       no reading or writing the clipboard (emptying it
+                           still works).
       --private-atoms      own global atom table (GlobalAddAtom, DDE).
       --isolate-windows    no using windows of processes outside PROGRAM's tree
                            (they can still use PROGRAM's windows).
