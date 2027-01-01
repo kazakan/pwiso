@@ -24,6 +24,9 @@ options:
                          TARGET is an existing folder (Q:=D:\\runs\\1), another
                          device name (COM8=COM12) or an NT path starting with a
                          single \\ (COM8=\\Device\\NamedPipe\\fake_com8). Repeatable.
+      --map-copy NAME=DIR  like --map, but to a fresh copy of the folder DIR, made
+                         for this run and removed afterwards. Repeatable.
+      --keep-copies      keep the --map-copy folders afterwards (printed to stderr).
   -e, --env KEY=VALUE    set an environment variable for PROGRAM. Repeatable.
   -C, --cwd DIR          working directory for PROGRAM (default: the current one).
       --new-console      give a console PROGRAM its own console window instead of
@@ -93,6 +96,11 @@ fn main() -> ExitCode {
     if !opts.quiet {
         eprintln!("pwiso: pid {}", child.id());
     }
+    if opts.cmd.keeps_copies() {
+        for dir in child.copies() {
+            eprintln!("pwiso: copy kept at {}", dir.display());
+        }
+    }
     let waited = match (opts.wait_tree, opts.timeout) {
         (true, t) => child.wait_all(t),
         (false, Some(t)) => child.wait_timeout(t),
@@ -159,6 +167,8 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
         Some(other) => return Err(format!("unknown command `{other}`")),
     }
     let mut maps = vec![];
+    let mut copies: Vec<(String, String)> = vec![];
+    let mut keep_copies = false;
     let mut env = vec![];
     let mut cwd = None;
     let mut console = Console::Inherit;
@@ -178,6 +188,15 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
         match a.as_str() {
             "--" => break,
             "-m" | "--map" => maps.push(Mapping::parse(&value("--map")?).map_err(|e| format!("--map {e}"))?),
+            "--map-copy" => {
+                let v = value("--map-copy")?;
+                let (n, d) = v
+                    .split_once('=')
+                    .filter(|(n, d)| !n.is_empty() && !d.is_empty())
+                    .ok_or_else(|| format!("--map-copy `{v}`: expected NAME=DIR"))?;
+                copies.push((n.to_string(), d.to_string()));
+            }
+            "--keep-copies" => keep_copies = true,
             "-e" | "--env" => {
                 let v = value("--env")?;
                 let (k, val) =
@@ -220,6 +239,10 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
     for m in maps {
         cmd.map(m);
     }
+    for (n, d) in copies {
+        cmd.map_copy(&n, d).map_err(|e| format!("--map-copy {e}"))?;
+    }
+    cmd.keep_copies(keep_copies);
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -266,6 +289,14 @@ mod tests {
     }
 
     #[test]
+    fn map_copy_and_keep_copies() {
+        let tmp = std::env::temp_dir();
+        let Ok(Parsed::Run(o)) = p(&["run", "--map-copy", &format!("q:={}", tmp.display()), "--keep-copies", "--", "a"]) else { panic!() };
+        assert!(o.cmd.keeps_copies());
+        assert!(o.cmd.mappings().is_empty(), "copies become mappings only when the program starts");
+    }
+
+    #[test]
     fn sizes_and_cpu_lists() {
         assert_eq!(parse_size("512M"), Ok(512 << 20));
         assert_eq!(parse_size("2gb"), Ok(2 << 30));
@@ -300,6 +331,8 @@ mod tests {
             &["run", "--cpus", "3-1", "--", "a"],
             &["run", "--memory-limit", "lots", "--", "a"],
             &["run", "--max-processes", "0", "--", "a"],
+            &["run", "--map-copy", "Q:", "--", "a"],
+            &["run", "--map-copy", r"Q:=C:\no\such\folder\pwiso", "--", "a"],
         ] {
             assert!(p(bad).is_err(), "{bad:?}");
         }

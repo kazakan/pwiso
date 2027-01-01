@@ -53,6 +53,8 @@ pwiso run [options] -- PROGRAM [ARGS]...
 | Option | Meaning |
 | --- | --- |
 | `-m`, `--map NAME=TARGET` | Inside PROGRAM, `NAME` resolves to `TARGET`. Repeatable. |
+| `--map-copy NAME=DIR` | Like `--map`, but to a fresh copy of the folder `DIR`, made for this run and removed afterwards. Every run starts from the same files, and `DIR` is never changed. Repeatable. |
+| `--keep-copies` | Keep the `--map-copy` folders afterwards, e.g. to look at what a failed test left; their paths are printed to stderr. |
 | `-e`, `--env KEY=VALUE` | Set an environment variable for PROGRAM. Repeatable. |
 | `-C`, `--cwd DIR` | Working directory for PROGRAM. Default: the current one. |
 | `--new-console` | Give a console PROGRAM its own console window instead of pwiso's stdin, stdout and stderr. |
@@ -110,9 +112,9 @@ let exit_code = child.wait()?;
 ```
 
 Dropping the `Child` (or `Child::kill`) ends the program and everything it started.
-`Command` also has `temp_dir`, `memory_limit`, `cpu_rate`, `cpu_affinity`,
+`Command` also has `map_copy`, `keep_copies`, `temp_dir`, `memory_limit`, `cpu_rate`, `cpu_affinity`,
 `max_processes`, `block_clipboard` and `private_global_atoms`; `Child` has
-`wait_timeout`, `wait_all` (the whole tree) and `process_ids`, which lists every
+`wait_timeout`, `wait_all` (the whole tree), `copies` (where the copies are) and `process_ids`, which lists every
 process in the tree, handy for finding the windows of a program that opens them
 from a child process.
 

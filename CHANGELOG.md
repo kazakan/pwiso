@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--max-processes`, `--no-clipboard` and `--private-atoms`, with matching
   `Command` methods.
 - `Child::wait_timeout` and `Child::process_ids` (every process in the tree).
+- `--map-copy NAME=DIR` (`Command::map_copy`): map a drive letter to a fresh copy
+  of a folder for each run, removed afterwards; `--keep-copies` keeps it.
 
 ### Fixed
 
