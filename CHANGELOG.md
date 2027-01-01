@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--grant DIR` (`Command::account`, `any_account`, `grant`, the `accounts` module)
   run a program as a local test user with its own HKCU, AppData and user folders,
   with its windows on the caller's desktop.
+- README: the 1023-character command-line limit is now documented.
 
 ### Fixed
 

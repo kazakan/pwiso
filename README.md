@@ -199,6 +199,10 @@ them: Win32, the C runtime, .NET, Java, 32-bit and 64-bit programs alike.
 - **Input focus.** All copies share one desktop, so keyboard input goes to the
   window in front. Tools that drive several copies at once need to take turns
   for input; screenshots of each window work in parallel.
+- **Command line length.** The whole command line (PROGRAM and its arguments,
+  quoted) can be at most 1023 characters, against about 32000 for a program
+  started normally; longer ones fail to start with "The parameter is incorrect".
+  Pass long input through a file or a response file instead.
 - pwiso needs the Secondary Logon service (`seclogon`), which is enabled by default.
 
 ## License
