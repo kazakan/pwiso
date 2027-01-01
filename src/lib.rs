@@ -220,6 +220,7 @@ pub(crate) struct Limits {
     pub(crate) processes: Option<u32>,
     pub(crate) block_clipboard: bool,
     pub(crate) private_atoms: bool,
+    pub(crate) protect_system: bool,
 }
 
 impl Command {
@@ -303,6 +304,16 @@ impl Command {
     /// Whether [`Command::keep_copies`] is on.
     pub fn keeps_copies(&self) -> bool {
         self.keep_copies
+    }
+
+    /// Stop the program changing machine-wide settings that every other program
+    /// sees: system parameters (`SystemParametersInfo`: mouse, keyboard, fonts,
+    /// wallpaper, ...), display settings (`ChangeDisplaySettings`: resolution), new
+    /// desktops (`CreateDesktop`, `SwitchDesktop`), and logging off or shutting down
+    /// (`ExitWindowsEx`). The calls fail with an access-denied error.
+    pub fn protect_system(&mut self, yes: bool) -> &mut Self {
+        self.limits.protect_system = yes;
+        self
     }
 
     /// Give the program its own temporary folder: `TMP` and `TEMP` point at `dir`,

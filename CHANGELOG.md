@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Child::wait_timeout` and `Child::process_ids` (every process in the tree).
 - `--map-copy NAME=DIR` (`Command::map_copy`): map a drive letter to a fresh copy
   of a folder for each run, removed afterwards; `--keep-copies` keeps it.
+- `--protect-system` (`Command::protect_system`): the program tree cannot change
+  system parameters or display settings, create or switch desktops, or log off
+  and shut down Windows.
 
 ### Fixed
 
