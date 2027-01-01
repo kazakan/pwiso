@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--protect-system` (`Command::protect_system`): the program tree cannot change
   system parameters or display settings, create or switch desktops, or log off
   and shut down Windows.
+- `--isolate-windows` (`Command::isolate_windows`): the program tree cannot use
+  windows of processes outside it; outside processes can still use its windows.
 
 ### Fixed
 

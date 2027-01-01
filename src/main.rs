@@ -44,6 +44,8 @@ limits (for PROGRAM and everything it starts, together):
       --max-processes N    at most N processes at once; more fail to start.
       --no-clipboard       no reading or writing the clipboard.
       --private-atoms      own global atom table (GlobalAddAtom, DDE).
+      --isolate-windows    no using windows of processes outside PROGRAM's tree
+                           (they can still use PROGRAM's windows).
       --protect-system     no changing system parameters or display settings, no
                            new desktops, no logging off or shutting down.
 
@@ -179,7 +181,7 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
     let mut timeout = None;
     let mut temp = None;
     let (mut memory, mut cpu_rate, mut cpus, mut max_processes) = (None, None, None, None);
-    let (mut no_clipboard, mut private_atoms, mut protect_system) = (false, false, false);
+    let (mut no_clipboard, mut private_atoms, mut protect_system, mut isolate_windows) = (false, false, false, false);
     loop {
         let Some(a) = it.next() else { return Err("missing `-- PROGRAM`".into()) };
         let a = a.into_string().map_err(|a| format!("bad option `{}`", a.to_string_lossy()))?;
@@ -232,6 +234,7 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
             "--no-clipboard" => no_clipboard = true,
             "--private-atoms" => private_atoms = true,
             "--protect-system" => protect_system = true,
+            "--isolate-windows" => isolate_windows = true,
             "-h" | "--help" => return Ok(Parsed::Help),
             other => return Err(format!("unknown option `{other}`")),
         }
@@ -267,7 +270,7 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
     if let Some(n) = max_processes {
         cmd.max_processes(n).map_err(|e| format!("--max-processes: {e}"))?;
     }
-    cmd.block_clipboard(no_clipboard).private_global_atoms(private_atoms).protect_system(protect_system);
+    cmd.block_clipboard(no_clipboard).private_global_atoms(private_atoms).protect_system(protect_system).isolate_windows(isolate_windows);
     Ok(Parsed::Run(Box::new(Options { cmd, quiet, wait_tree, timeout })))
 }
 
@@ -302,6 +305,7 @@ mod tests {
     #[test]
     fn protect_system_flag() {
         assert!(matches!(p(&["run", "--protect-system", "--", "a"]), Ok(Parsed::Run(_))));
+        assert!(matches!(p(&["run", "--isolate-windows", "--", "a"]), Ok(Parsed::Run(_))));
     }
 
     #[test]

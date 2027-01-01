@@ -221,6 +221,7 @@ pub(crate) struct Limits {
     pub(crate) block_clipboard: bool,
     pub(crate) private_atoms: bool,
     pub(crate) protect_system: bool,
+    pub(crate) isolate_windows: bool,
 }
 
 impl Command {
@@ -313,6 +314,15 @@ impl Command {
     /// (`ExitWindowsEx`). The calls fail with an access-denied error.
     pub fn protect_system(&mut self, yes: bool) -> &mut Self {
         self.limits.protect_system = yes;
+        self
+    }
+
+    /// Stop the program using windows and other USER handles of processes outside
+    /// its tree: it cannot send them messages, read their text, move, hide or close
+    /// them. Processes outside, such as a test runner, can still see, capture and
+    /// drive the program's windows.
+    pub fn isolate_windows(&mut self, yes: bool) -> &mut Self {
+        self.limits.isolate_windows = yes;
         self
     }
 
